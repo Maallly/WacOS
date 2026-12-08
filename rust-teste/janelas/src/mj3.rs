@@ -614,7 +614,10 @@ pub fn sample_bar(i: &mut Info) {
         }
         // esquerda: a cor mais comum numa linha do topo, logo depois da faixa dos botões do Mac (só 24 pt)
         let lx = if i.custom { (patch_left(i) * sc) as i32 + 4 } else { (PATCH_L * sc) as i32 + 4 };
-        let linha: Vec<u32> = (lx..w_.min(lx + (24.0 * sc) as i32)).map(|x| at(x, y0)).collect();
+        // 3 pt do topo e não 5: com o gancho das abas a 1ª aba começa logo depois dos botões e a linha a 5 pt já cai dentro
+        // dela (o Brave: a faixa atrás dos botões saía na cor da aba ativa, #39393B, e não na da barra, #1F1F23)
+        let yl = (3.0 * sc) as i32;
+        let linha: Vec<u32> = (lx..w_.min(lx + (24.0 * sc) as i32)).map(|x| at(x, yl)).collect();
         SelectObject(mem, old);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem);
