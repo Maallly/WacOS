@@ -769,6 +769,9 @@ pub fn attach(h: HWND, mode: i32) {
             if i.custom && exe_name() == "zen.exe" {
                 medir_botoes(i);
             }
+            if i.cromo {
+                SetTimer(i.overlay, 12, 40, None); // o menu do ˅ do próprio app (mj3, timer 12)
+            }
         }
         let corner: u32 = if leopard::on() { 3 } else { 2 }; // DWMWCP_ROUND (Leopard: ROUNDSMALL)
         let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);

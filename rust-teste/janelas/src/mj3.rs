@@ -36,6 +36,24 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => {
+                if w_.0 == 12 {
+                    // Chromium com a janela na frente: clique esquerdo na faixa das abas (o ˅ do próprio app, Brave) → procura o
+                    // menu que ele abre e o ajusta (levar_menu_da_seta, timer 9). Só lê o botão e o ponteiro, barato
+                    if let Some(i) = inf {
+                        // bit alto: apertado agora; bit baixo: foi apertado desde a última leitura (clique mais curto que o relógio)
+                        let apertou = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8001) != 0;
+                        if i.cromo && i.active && apertou && GetPropW(h, w!("MacSetaMenu")).is_invalid() {
+                            let mut c = POINT::default();
+                            let _ = GetCursorPos(&mut c);
+                            let r = bar_rect(i);
+                            if c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom {
+                                let _ = SetPropW(h, w!("MacSetaMenu"), HANDLE(1 as *mut _));
+                                SetTimer(h, 9, 40, None);
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if w_.0 == 9 {
                     // o menu do ˅: levar para baixo do ˅ da direita (até 40 tentativas de 40 ms)
                     let n = GetPropW(h, w!("MacSetaMenu")).0 as isize + 1;
