@@ -59,6 +59,12 @@ struct Anim {
     replica: Vec<isize>,
     /// restaurar: esperando a janela redesenhar antes de tirar a camada
     settle_at: f64,
+    /// minimizar "ao vivo": a janela volta, fora da tela, durante a animação (as faixas são miniaturas vivas do DWM, o
+    /// fundo animado continua animando). `live_wr`: onde ela estava; `live_wp`: a posição dela já minimizada
+    live: bool,
+    live_on: bool,
+    live_wr: RECT,
+    live_wp: WINDOWPLACEMENT,
 }
 #[derive(Clone, Copy)]
 struct Lembrada {
@@ -150,7 +156,62 @@ fn real_back() {
     }
     dock::raise();
 }
+/// minimizar ao vivo, passo 1: com a janela já minimizada, ela volta (sem ativar) para fora da tela, do mesmo tamanho. O DWM
+/// continua desenhando-a (o app acha que está aberto) e as miniaturas das faixas ficam vivas
+fn live_tick() {
+    let st = s();
+    if !st.a.live || st.a.live_on || st.a.restore {
+        return;
+    }
+    let h = st.a.target;
+    unsafe {
+        if !IsWindow(h).as_bool() {
+            st.a.live = false;
+            return;
+        }
+        if !IsIconic(h).as_bool() {
+            if anim::now() - st.a.t0 > 400.0 {
+                st.a.live = false; // o app não minimizou
+            }
+            return;
+        }
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(h, &mut wp).is_err() || IsHungAppWindow(h).as_bool() {
+            st.a.live = false;
+            return;
+        }
+        st.a.live_wp = wp;
+        st.a.live_on = true;
+        pause(900); // os avisos de restaurar/minimizar que nós mesmos causamos não começam outro gênio
+        let w = st.a.live_wr;
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(h, None, w.left - 16000, w.top, w.right - w.left, w.bottom - w.top, SWP_NOACTIVATE | SWP_NOZORDER);
+        log!("gênio: janela ao vivo fora da tela durante a animação");
+    }
+}
+/// passo 2 (no fim, e em qualquer saída): a janela volta para a posição de antes e minimiza de novo, sem aparecer
+fn live_end() {
+    let st = s();
+    if !st.a.live_on {
+        return;
+    }
+    st.a.live_on = false;
+    let h = st.a.target;
+    unsafe {
+        if !IsWindow(h).as_bool() {
+            return;
+        }
+        pause(600);
+        let mut wp = st.a.live_wp;
+        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+        let _ = SetWindowPlacement(h, &wp);
+        if !IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+        }
+    }
+}
 fn finish() {
+    live_end();
     let st = s();
     for t in st.a.strips.drain(..).chain(st.a.replica.drain(..)) {
         if t != 0 {
@@ -880,6 +941,7 @@ unsafe extern "system" fn comp_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
 // ---------------------------------------------------------------- motor antigo: uma faixa de cada vez, quadro a quadro
 fn frame() {
     let st = s();
+    live_tick();
     if st.a.settle_at > 0.0 {
         if anim::now() - st.a.settle_at > 260.0 {
             finish(); // a janela já redesenhou atrás
@@ -1081,7 +1143,15 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     }
     let (inset, maxed) = (st.a.inset, st.a.maxed); // calculados pelo window_area
     st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
-    if shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
+    // ao vivo: só ao minimizar, com a janela ainda na tela (pergunta do Windows) e sem ser maximizada (essa não cabe fora da tela)
+    unsafe {
+        let mut wr = RECT::default();
+        if !restore && !maxed && shell::setting("genio_vivo", "1") == "1" && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && GetWindowRect(h, &mut wr).is_ok() {
+            st.a.live = true;
+            st.a.live_wr = wr;
+        }
+    }
+    if !st.a.live && shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
         return;
     }
     let o = st.ov_rect;
