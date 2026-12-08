@@ -29,7 +29,7 @@ use comum::*;
 
 use crate::{anim, apps, dock, liquid, log, mesa, revelar, shell, ui};
 
-const MAX_STRIPS: i32 = 120; // uma faixa a cada ~5 px de janela: a curva do funil sem degraus
+const MAX_STRIPS: i32 = 260; // uma faixa a cada ~3 px de janela: a curva do funil sem degraus
 const DURATION: f32 = 0.58; // s, com a curva padrão do Mac (era 0,42: rápido demais)
 const WM_GN_FRAME: u32 = WM_APP + 90;
 const WM_GN_MEDIA: u32 = WM_APP + 91;
@@ -1148,7 +1148,7 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         st.ov_rect = RECT { left: o.left.min(ms.left), top: o.top.min(ms.top), right: o.right.max(ms.right), bottom: o.bottom.max(ms.bottom) };
     }
     let (inset, maxed) = (st.a.inset, st.a.maxed); // calculados pelo window_area
-    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
+    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, n: ((vis.bottom - vis.top) / 3).clamp(24, MAX_STRIPS), ..Default::default() };
     // ao vivo: só ao minimizar, com a janela ainda na tela (pergunta do Windows) e sem ser maximizada (essa não cabe fora da tela)
     unsafe {
         let mut wr = RECT::default();
