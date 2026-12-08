@@ -142,6 +142,7 @@ fn real_back() {
         return;
     }
     st.a.real_back = true;
+    live_end(); // abrir ao vivo: sai de fora da tela para o lugar dela
     shell::restaurar(st.a.target);
     shell::traz_pra_frente(st.a.target);
     unsafe {
@@ -199,6 +200,11 @@ fn live_end() {
     let h = st.a.target;
     unsafe {
         if !IsWindow(h).as_bool() {
+            return;
+        }
+        if st.a.restore {
+            let w = st.a.live_wr; // abrir: volta ao lugar
+            let _ = SetWindowPos(h, None, w.left, w.top, w.right - w.left, w.bottom - w.top, SWP_NOACTIVATE | SWP_NOZORDER);
             return;
         }
         pause(600);
@@ -1146,7 +1152,19 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     // ao vivo: só ao minimizar, com a janela ainda na tela (pergunta do Windows) e sem ser maximizada (essa não cabe fora da tela)
     unsafe {
         let mut wr = RECT::default();
-        if !restore && !maxed && shell::setting("genio_vivo", "1") == "1" && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && GetWindowRect(h, &mut wr).is_ok() {
+        if restore && shell::setting("genio_vivo", "1") == "1" && IsIconic(h).as_bool() && !IsHungAppWindow(h).as_bool() {
+            // abrir ao vivo: a janela volta já, fora da tela, e o app redesenha com o conteúdo de verdade (a foto da janela
+            // minimizada era a última do cache do DWM, baixa e velha); no meio da animação ela vai para o lugar
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            if !IsIconic(h).as_bool() && GetWindowRect(h, &mut wr).is_ok() && wr.right > wr.left {
+                let _ = SetWindowPos(h, None, wr.left - 16000, wr.top, wr.right - wr.left, wr.bottom - wr.top, SWP_NOACTIVATE | SWP_NOZORDER);
+                st.a.live = true;
+                st.a.live_on = true;
+                st.a.live_wr = wr;
+                pause(900);
+            }
+        }
+        if !restore && shell::setting("genio_vivo", "1") == "1" && !IsIconic(h).as_bool() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && GetWindowRect(h, &mut wr).is_ok() {
             st.a.live = true;
             st.a.live_wr = wr;
         }
