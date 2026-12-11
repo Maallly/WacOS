@@ -656,7 +656,7 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 7] = [
+const G_GANCHOS: [GanchoChromium; 8] = [
     // Chrome 157.0.8103.79 (chrome.dll.pdb 57DD8BAFFD89996F4C4C44205044422E1): vftable 0x100845a0, slot 123
     GanchoChromium { dll: "chrome.dll", vt: 0x100845a0, slot: 123, func: 0x371cb40, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 158.0.8127.37, medido sem o .pdb (27/11/2026): a única função do chrome.dll com os 16 bytes da 157 está em
@@ -677,6 +677,10 @@ const G_GANCHOS: [GanchoChromium; 7] = [
     // e 0x11bf1498. Sem a linha os botões do Mac cobriam a 1ª aba do Brave
     GanchoChromium { dll: "chrome.dll", vt: 0x11bf0ff8, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     GanchoChromium { dll: "chrome.dll", vt: 0x11bf1498, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Edge 158.0.4370.61 (msedge.dll, medido no arquivo do disco e confirmado ao vivo): o prólogo do Edge (push rsi/rdi/rbx)
+    // difere do Chrome, então a assinatura é outra. A função vizinha 0x2604520 tem o mesmo desenho mas o Edge NÃO a chama
+    // (testado com um desvio em cada tabela candidata e a janela redimensionada: só 0x2604420 foi chamada), slot 159
+    GanchoChromium { dll: "msedge.dll", vt: 0x125c61b8, slot: 159, func: 0x2604420, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x0f, 0x57, 0xc0] },
 ];
 /// o segundo ponteiro trocado (versões com duas tabelas apontando para a mesma função, como o Brave)
 static G_LP_SLOT2: AtomicIsize = AtomicIsize::new(0);
