@@ -649,7 +649,7 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 9] = [
+const G_GANCHOS: [GanchoChromium; 11] = [
     // Helium 0.23.1.1 (Chromium 159.0.8154.58), informado no PR #347.
     GanchoChromium { dll: "chrome.dll", vt: 0x10144848, slot: 123, func: 0x34af9c0, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 157.0.8103.79 (chrome.dll.pdb 57DD8BAFFD89996F4C4C44205044422E1): vftable 0x100845a0, slot 123
@@ -676,6 +676,15 @@ const G_GANCHOS: [GanchoChromium; 9] = [
     // difere do Chrome, então a assinatura é outra. A função vizinha 0x2604520 tem o mesmo desenho mas o Edge NÃO a chama
     // (testado com um desvio em cada tabela candidata e a janela redimensionada: só 0x2604420 foi chamada), slot 159
     GanchoChromium { dll: "msedge.dll", vt: 0x125c61b8, slot: 159, func: 0x2604420, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x0f, 0x57, 0xc0] },
+    // Thorium 158.0.8127.41 (chrome.dll, medido no arquivo do disco): compilado com AVX, então a mesma função tem os bytes VEX
+    // (vxorps/vmovups) e não casa com a assinatura do Chrome. Achada pelas strings "BrowserFrameViewWin::*" -> vftable
+    // 0x10f50430 (Layout no slot 23, OnPaint no 89, como nos outros) e o slot 123 tem o corpo igual ao do Helium
+    GanchoChromium { dll: "chrome.dll", vt: 0x10f50430, slot: 123, func: 0x3a8a780, sig: [0x48, 0x89, 0xd0, 0xc5, 0xf8, 0x57, 0xc0, 0xc5, 0xfc, 0x11, 0x42, 0x10, 0xc5, 0xf8, 0x10, 0x81] },
+    // NAVER Whale 5.41.429.8 (whale.dll): a vftable tem 156 virtuais a mais na frente (Layout 179, OnPaint 245), então o
+    // slot esperado 123+156 = 279, mas o 279 é uma função de 3 bytes: o slot 280 tem o prólogo do Edge (xmm6-9 salvos) e
+    // foi conferido ao vivo (gancho no slot 280, faixa à esquerda, aba ao lado). O Slimjet (classe Slimjet64_WidgetWin_1,
+    // sem faixa do WacOS) não entra: nada cobre a aba lá
+    GanchoChromium { dll: "whale.dll", vt: 0x1089c968, slot: 280, func: 0x9558020, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0x44, 0x0f, 0x29, 0x4c, 0x24, 0x50, 0x44, 0x0f, 0x29] },
 ];
 /// o segundo ponteiro trocado (versões com duas tabelas apontando para a mesma função, como o Brave)
 static G_LP_SLOT2: AtomicIsize = AtomicIsize::new(0);
