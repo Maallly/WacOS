@@ -649,7 +649,7 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 5] = [
+const G_GANCHOS: [GanchoChromium; 7] = [
     // Chrome 157.0.8103.79 (chrome.dll.pdb 57DD8BAFFD89996F4C4C44205044422E1): vftable 0x100845a0, slot 123
     GanchoChromium { dll: "chrome.dll", vt: 0x100845a0, slot: 123, func: 0x371cb40, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 158.0.8127.37, medido sem o .pdb (27/11/2026): a única função do chrome.dll com os 16 bytes da 157 está em
@@ -665,6 +665,11 @@ const G_GANCHOS: [GanchoChromium; 5] = [
     // de código antes de cada uma): 0x1197ba50 e 0x1197bef0. Sem saber qual das duas o Brave instancia, as duas são trocadas
     GanchoChromium { dll: "chrome.dll", vt: 0x1197ba50, slot: 123, func: 0x3d49b00, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     GanchoChromium { dll: "chrome.dll", vt: 0x1197bef0, slot: 123, func: 0x3d49b00, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Brave 159.1.101.63 (chrome.dll de 08/12/2026, medido no arquivo do disco como o 158.1.100.62): uma única função com os 16
+    // bytes (0x3d8a980) e duas tabelas apontando para ela no slot 123 (123 ponteiros de código antes de cada uma): 0x11bf0ff8
+    // e 0x11bf1498. Sem a linha os botões do Mac cobriam a 1ª aba do Brave
+    GanchoChromium { dll: "chrome.dll", vt: 0x11bf0ff8, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    GanchoChromium { dll: "chrome.dll", vt: 0x11bf1498, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
 ];
 /// o segundo ponteiro trocado (versões com duas tabelas apontando para a mesma função, como o Brave)
 static G_LP_SLOT2: AtomicIsize = AtomicIsize::new(0);
