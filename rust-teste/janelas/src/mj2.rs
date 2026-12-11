@@ -6,7 +6,8 @@ pub fn apply_region(i: &mut Info) {
     unsafe {
         // barra própria (Chromium/Electron): nunca recorta (a região não corta o conteúdo da GPU e desligava o quadro do
         // DWM). Os cantos são os do DWM (modo leve).
-        if i.custom {
+        // idem Chromium com a barra do Windows (Stremio Enhanced): sem o quadro do DWM, a borda invisível aparecia pintada
+        if i.custom || class_name(h) == "Chrome_WidgetWin_1" {
             if i.rgn.cx != 0 {
                 i.rgn = SIZE::default();
                 let _ = SetWindowRgn(h, None, true);
@@ -77,7 +78,7 @@ pub fn zoom_rect(i: &mut Info) -> RECT {
     // bordas invisíveis de redimensionar: ficam para fora da área, como numa janela maximizada
     let (l, t, rr_, b) = insets(i);
     let wa = mi.rcWork;
-    RECT { left: wa.left - l, top: wa.top - t, right: wa.right + rr_, bottom: wa.bottom + b }
+    RECT { left: wa.left + 2 - l, top: wa.top + 2 - t, right: wa.right - 2 + rr_, bottom: wa.bottom - 2 + b }
 }
 /// encaixe (sem o botão de maximizar o Windows não encaixa sozinho): mouse na borda esquerda/direita = metade da tela;
 /// num canto = um quarto; no topo = ampliar. 0: nada, 1: encaixar em t, 2: ampliar
@@ -142,9 +143,11 @@ pub fn show_preview(i: &mut Info, mut t: RECT) {
         if i.preview.0.is_null() {
             registra_canto();
             i.preview = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("MacJanelaCanto"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, g_mod(), None).unwrap_or_default();
+            espelha_captura(i.owner, i.preview);
             if i.preview.0.is_null() {
                 return;
             }
+            limpa_fundo_auxiliar(i.preview);
         }
         let (ww, hh) = (t.right - t.left, t.bottom - t.top);
         if ww <= 0 || hh <= 0 {
@@ -278,6 +281,7 @@ pub fn zoom_show(h: HWND) {
 unsafe extern "system" fn zoom_safety(h: HWND, _: u32, _: usize, _: u32) {
     // pânico aqui não pode derrubar o programa onde a DLL está (vira o valor neutro)
     crate::guarda((), || {
+        conta(h, "ampliar: o Shell não respondeu em 1,5 s, a janela volta sozinha");
         zoom_show(h);
     })
 }
@@ -353,6 +357,13 @@ pub fn move_animated(i: &mut Info, z: RECT) {
             SetTimer(h, ZOOM_TIMER, 1500, Some(zoom_safety));
         }
         let _ = SetWindowPos(h, None, z.left, z.top, z.right - z.left, z.bottom - z.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // o app limitou o tamanho (o console do Windows 10, conhost: no máximo o buffer, em células inteiras) e, quando
+        // só dois lados mudavam, prendeu a janela pelo canto de baixo/direita: ela ficava deslocada para baixo e para a
+        // direita em vez de encostar no canto da área (0x04rt3m, PowerShell no 19045). O canto de cima/esquerda é o pedido
+        let agora = win_rect(h);
+        if (agora.left != z.left || agora.top != z.top) && (agora.right - agora.left != z.right - z.left || agora.bottom - agora.top != z.bottom - z.top) {
+            let _ = SetWindowPos(h, None, z.left, z.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if anim {
             // o app redesenha no tamanho novo (escondido): o Shell tira a foto já com o layout novo
             let _ = UpdateWindow(h);
@@ -376,6 +387,10 @@ pub fn toggle_zoom(i: &mut Info) {
                 i.before = b;
             }
             move_animated(i, b);
+            return;
+        }
+        if !comum::ampliacao::cantos_ao_maximizar() {
+            let _ = ShowWindow(h, if zoomed(h) { SW_RESTORE } else { SW_MAXIMIZE });
             return;
         }
         // barra própria (Chrome, Electron): as bordas invisíveis lidas AGORA, ainda maximizada. Logo depois do SW_RESTORE

@@ -62,6 +62,7 @@ pub struct Gfx {
     #[allow(dead_code)]
     visual: IDCompositionVisual,
     backbuffer: Option<ID2D1Bitmap1>,
+    janela: HWND,
 }
 impl Gfx {
     /// D3D11 (com suporte a vídeo: o Quick Look toca vídeo neste dispositivo) na placa que liga a tela, D2D e a swap
@@ -116,7 +117,7 @@ impl Gfx {
             visual.SetContent(&swap).ok()?;
             target.SetRoot(&visual).ok()?;
             dcomp.Commit().ok()?;
-            let mut g = Gfx { d3d, d2d, dc, swap, dcomp, target, visual, backbuffer: None };
+            let mut g = Gfx { d3d, d2d, dc, swap, dcomp, target, visual, backbuffer: None, janela: hwnd };
             g.bind();
             Some(g)
         }
@@ -174,11 +175,21 @@ impl Gfx {
     /// já com BeginDraw; desenhe em DIPs
     pub fn begin(&self, dpi: f32) -> Option<ID2D1DeviceContext> {
         self.backbuffer.as_ref()?;
+        // minimizada, a área do cliente é minúscula: o quadro desenhado ali ficava guardado e, ao restaurar, aparecia por um
+        // instante no canto de cima à esquerda (uma janelinha de cantos quase retos: a "ponta")
+        if self.minimizada() {
+            return None;
+        }
         unsafe {
             self.dc.SetDpi(dpi, dpi);
             self.dc.BeginDraw();
         }
         Some(self.dc.clone())
+    }
+    /// a janela está minimizada: begin() não desenha (quem tem outro caminho de desenho também espera, para não desenhar
+    /// por baixo da Composição)
+    pub fn minimizada(&self) -> bool {
+        unsafe { IsIconic(self.janela).as_bool() }
     }
     /// EndDraw + Present
     pub fn end(&self) -> Result<()> {
@@ -465,16 +476,17 @@ pub unsafe fn capsule(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: Rect
     }
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.075) } else { col(1.0, 1.0, 1.0, 0.94) });
     dc.FillRoundedRectangle(&rr(r, radius, radius), br);
+    let fio = crate::vidro::contorno(); // vidro_contorno (GitHub #3): a força dos contornos
     let st = if dark {
-        [(0.0, col(1.0, 1.0, 1.0, 0.20)), (0.5, col(1.0, 1.0, 1.0, 0.05)), (1.0, col(1.0, 1.0, 1.0, 0.10))]
+        [(0.0, col(1.0, 1.0, 1.0, 0.20 * fio)), (0.5, col(1.0, 1.0, 1.0, 0.05 * fio)), (1.0, col(1.0, 1.0, 1.0, 0.10 * fio))]
     } else {
-        [(0.0, col(0.0, 0.0, 0.0, 0.05)), (0.5, col(0.0, 0.0, 0.0, 0.07)), (1.0, col(0.0, 0.0, 0.0, 0.12))]
+        [(0.0, col(0.0, 0.0, 0.0, 0.05 * fio)), (0.5, col(0.0, 0.0, 0.0, 0.07 * fio)), (1.0, col(0.0, 0.0, 0.0, 0.12 * fio))]
     };
     if let Some(lg) = gradient(dc, &st, (0.0, r.top), (0.0, r.bottom)) {
         dc.DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), radius, radius), &lg, 0.6, None);
     }
     if !dark {
-        br.SetColor(&col(1.0, 1.0, 1.0, 0.9));
+        br.SetColor(&col(1.0, 1.0, 1.0, (0.9 * fio).min(1.0)));
         dc.DrawRoundedRectangle(&rr(rf(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0), radius - 1.0, radius - 1.0), br, 0.6, None);
     }
 }
@@ -485,17 +497,19 @@ pub unsafe fn panel(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF,
     let inner = squircle::squircle(&f, grow(r, -0.5), radius - 0.5);
     let outer = squircle::squircle(&f, grow(r, 0.5), radius + 0.5);
     let a = |d: f32, l: f32| if dark { d } else { l };
+    let fio = crate::vidro::contorno(); // vidro_contorno (GitHub #3)
+    let b = |d: f32, l: f32| (a(d, l) * fio).min(1.0);
     br.SetColor(&col(1.0, 1.0, 1.0, a(0.03, 0.10))); // reflexo suave
     if let Some(b) = &body {
         dc.FillGeometry(b, br, None);
     }
     if let Some(i) = &inner {
-        let st = [(0.0, col(1.0, 1.0, 1.0, a(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, a(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, a(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, a(0.22, 0.80)))];
+        let st = [(0.0, col(1.0, 1.0, 1.0, b(0.34, 0.95))), (0.25, col(1.0, 1.0, 1.0, b(0.08, 0.45))), (0.75, col(1.0, 1.0, 1.0, b(0.05, 0.35))), (1.0, col(1.0, 1.0, 1.0, b(0.22, 0.80)))];
         if let Some(lg) = gradient(dc, &st, (r.left, r.top), (r.right, r.bottom)) {
             dc.DrawGeometry(i, &lg, 1.0, None);
         }
     }
-    br.SetColor(&col(0.0, 0.0, 0.0, a(0.40, 0.08))); // borda escura fina por fora: 1 px inteiro
+    br.SetColor(&col(0.0, 0.0, 0.0, b(0.40, 0.08))); // borda escura fina por fora: 1 px inteiro
     if let Some(o) = &outer {
         dc.DrawGeometry(o, br, 1.0, None);
     }
@@ -506,6 +520,21 @@ pub unsafe fn window_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f
     let Some(g) = squircle::squircle(&f, rf(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5) else { return };
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.16) } else { col(0.0, 0.0, 0.0, 0.16) });
     dc.DrawGeometry(&g, br, 1.0, None);
+}
+/// contorno da janela no Sequoia (o mesmo do Safari, ui::borda_janela): escuro, um fio preto por fora e um claro
+/// fino por dentro; claro, um fio cinza
+pub unsafe fn sequoia_rim(dc: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, w: f32, h: f32, radius: f32, dark: bool) {
+    let f = factory(dc);
+    if let Some(g) = squircle::squircle(&f, rf(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5) {
+        br.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.85) } else { col(0.0, 0.0, 0.0, 0.22) });
+        dc.DrawGeometry(&g, br, 1.0, None);
+    }
+    if dark {
+        if let Some(g) = squircle::squircle(&f, rf(1.5, 1.5, w - 1.5, h - 1.5), radius - 1.5) {
+            br.SetColor(&col(1.0, 1.0, 1.0, 0.13));
+            dc.DrawGeometry(&g, br, 1.0, None);
+        }
+    }
 }
 /// Tudo o que vem depois fica recortado no contorno da janela (canto contínuo). PopLayer depois, se true.
 pub unsafe fn push_window_clip(dc: &ID2D1DeviceContext, w: f32, h: f32, radius: f32) -> bool {
@@ -547,6 +576,11 @@ pub fn scene_error() -> String {
     SCENE_ERR.get().clone()
 }
 /// None: desenhe direto
+/// texto da cena em tons de cinza (o Ajustes pede: o resto da janela dele já é assim); os outros apps Tahoe ficam como estão
+static TEXTO_CINZA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn texto_cinza(on: bool) {
+    TEXTO_CINZA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 pub unsafe fn scene_begin(main: &ID2D1DeviceContext, slot: usize, w_dip: f32, h_dip: f32, dpi: f32) -> Option<ID2D1DeviceContext> {
     if slot >= 4 {
         return None;
@@ -561,6 +595,9 @@ pub unsafe fn scene_begin(main: &ID2D1DeviceContext, slot: usize, w_dip: f32, h_
         *s = Scene { dev: Some(dev.clone()), ..Default::default() };
         match dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) {
             Ok(dc) => {
+                if TEXTO_CINZA.load(std::sync::atomic::Ordering::Relaxed) {
+                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                }
                 s.blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
                 s.dc = Some(dc);
             }
@@ -632,13 +669,27 @@ pub unsafe fn scene_draw(dc: &ID2D1DeviceContext, slot: usize, area: RectF, band
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let edge = area.top + band;
     let img: ID2D1Image = bmp.cast().unwrap();
-    // nítida: some na metade de baixo da faixa
-    if let Some(m) = gradient(&rt, &[(0.0, col(0.0, 0.0, 0.0, 0.0)), (1.0, col(0.0, 0.0, 0.0, 1.0))], (0.0, edge - band * 0.45), (0.0, edge)) {
-        layer_mask(dc, area, &m);
-        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        dc.PopLayer();
+    // nítida: some na metade de baixo da faixa (camada com máscara só na faixa; abaixo dela, desenho direto com clip)
+    let fade_top = (edge - band * 0.45).max(area.top);
+    if band > 0.0 && fade_top < edge {
+        if let Some(m) = gradient(&rt, &[(0.0, col(0.0, 0.0, 0.0, 0.0)), (1.0, col(0.0, 0.0, 0.0, 1.0))], (0.0, fade_top), (0.0, edge)) {
+            layer_mask(dc, rf(area.left, fade_top, area.right, edge), &m);
+            dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopLayer();
+            if edge < area.bottom {
+                dc.PushAxisAlignedClip(&rf(area.left, edge, area.right, area.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                dc.PopAxisAlignedClip();
+            }
+        } else {
+            dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.PopAxisAlignedClip();
+        }
     } else {
-        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.PopAxisAlignedClip();
     }
     // desfocada na faixa, mais fraca bem no alto (onde ficam o título e os botões)
     let Some(blur) = &s.blur else { return };

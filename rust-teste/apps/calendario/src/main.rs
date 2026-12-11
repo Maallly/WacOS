@@ -658,11 +658,12 @@ fn paint_content(x0: f32, sz: (f32, f32), dark: bool, text_c: Cor, gray: Cor, re
 }
 
 fn check(box_: RectF) {
-    unsafe {
-        br().SetColor(&rgb(255, 255, 255, 1.0));
-        app2d::rt().DrawLine(pt(box_.left + 3.0, box_.top + 6.8), pt(box_.left + 5.5, box_.top + 9.3), br(), 1.6, None);
-        app2d::rt().DrawLine(pt(box_.left + 5.5, box_.top + 9.3), pt(box_.left + 10.0, box_.top + 3.8), br(), 1.6, None);
-    }
+    app2d::polyline(
+        &[pt(box_.left + 3.0, box_.top + 6.8), pt(box_.left + 5.5, box_.top + 9.3), pt(box_.left + 10.0, box_.top + 3.8)],
+        rgb(255, 255, 255, 1.0),
+        1.6,
+        false,
+    );
 }
 
 fn paint_golden() {
@@ -772,10 +773,8 @@ fn paint_golden() {
     text(&tr("Hoje"), tf("seg"), td, text_c);
     let cy = 81.0;
     let (px, nxx) = ((pv.left + pv.right) / 2.0, (nx.left + nx.right) / 2.0);
-    line(pt(px + 2.0, cy - 5.0), pt(px - 3.0, cy), text_c, 1.6);
-    line(pt(px - 3.0, cy), pt(px + 2.0, cy + 5.0), text_c, 1.6);
-    line(pt(nxx - 2.0, cy - 5.0), pt(nxx + 3.0, cy), text_c, 1.6);
-    line(pt(nxx + 3.0, cy), pt(nxx - 2.0, cy + 5.0), text_c, 1.6);
+    app2d::polyline(&[pt(px + 2.0, cy - 5.0), pt(px - 3.0, cy), pt(px + 2.0, cy + 5.0)], text_c, 1.6, false);
+    app2d::polyline(&[pt(nxx - 2.0, cy - 5.0), pt(nxx + 3.0, cy), pt(nxx - 2.0, cy + 5.0)], text_c, 1.6, false);
     hit(3, -1, 0, pv);
     hit(3, 0, 0, td);
     hit(3, 1, 0, nx);
@@ -970,6 +969,22 @@ fn nav(dir: i32) {
     invalidate();
 }
 
+fn ics_property_time(key: &str, value: &str) -> (i64, bool) {
+    use chrono::TimeZone;
+    let zone = key.split(';').find_map(|part| part.strip_prefix("TZID="));
+    match zone {
+        Some(zone) if value.len() != 8 && !value.ends_with('Z') => {
+            let date = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok();
+            let zone = zone.trim_matches('"').parse::<chrono_tz::Tz>().ok();
+            let minutes = date.zip(zone).and_then(|(date, zone)| {
+                zone.from_local_datetime(&date).earliest().map(|t| t.timestamp().div_euclid(60))
+            });
+            (minutes.unwrap_or(0), false)
+        }
+        _ => ics_time(value),
+    }
+}
+
 fn ics_time(v: &str) -> (i64, bool) {
     let all_day = v.len() == 8;
     if v.len() < 8 {
@@ -990,6 +1005,31 @@ fn ics_time(v: &str) -> (i64, bool) {
     }
     (to_min(&s), all_day)
 }
+fn ics_duration(value: &str) -> Option<(i64, i64)> {
+    let mut value = value.strip_prefix('+').unwrap_or(value).strip_prefix('P')?;
+    let (mut days, mut seconds) = (0i64, 0i64);
+    let mut time = false;
+    while !value.is_empty() {
+        if !time && value.starts_with('T') {
+            time = true;
+            value = &value[1..];
+            continue;
+        }
+        let i = value.find(|c: char| !c.is_ascii_digit())?;
+        let n: i64 = value[..i].parse().ok()?;
+        match (time, *value.as_bytes().get(i)?) {
+            (false, b'W') => days = days.checked_add(n.checked_mul(7)?)?,
+            (false, b'D') => days = days.checked_add(n)?,
+            (true, b'H') => seconds = seconds.checked_add(n.checked_mul(3600)?)?,
+            (true, b'M') => seconds = seconds.checked_add(n.checked_mul(60)?)?,
+            (true, b'S') => seconds = seconds.checked_add(n)?,
+            _ => return None,
+        }
+        value = &value[i + 1..];
+    }
+    Some((days, seconds / 60))
+}
+
 fn import_ics() {
     let Some(path) = pick_file(false, &[("iCalendar (.ics)", "*.ics")], None, None) else { return };
     let mut un: Vec<String> = Vec::new();
@@ -1002,6 +1042,7 @@ fn import_ics() {
     }
     let mut n = 0;
     let mut cur = Ev::default();
+    let mut duration = None;
     let mut dentro = false;
     for l in &un {
         let (key, val) = match l.find(':') {
@@ -1011,12 +1052,22 @@ fn import_ics() {
         let k = key.split(';').next().unwrap_or("");
         if l == "BEGIN:VEVENT" {
             cur = Ev { cal: 1, ..Default::default() };
+            duration = None;
             dentro = true;
         } else if l == "END:VEVENT" && dentro {
             dentro = false;
             if cur.start != 0 {
                 cur.id = a().next_id;
                 a().next_id += 1;
+                if cur.end == 0 {
+                    if let Some((days, minutes)) = duration {
+                        if days <= 365_000 && minutes <= 525_600_000 {
+                            let time = from_min(cur.start);
+                            let day = from_min(add_days(cur.start, days as i32));
+                            cur.end = to_min(&SYSTEMTIME { wHour: time.wHour, wMinute: time.wMinute, ..day }) + minutes;
+                        }
+                    }
+                }
                 if cur.end == 0 || cur.end <= cur.start {
                     cur.end = if cur.all_day { add_days(cur.start, 1) } else { cur.start + 60 };
                 }
@@ -1024,11 +1075,13 @@ fn import_ics() {
                 n += 1;
             }
         } else if dentro && k == "DTSTART" {
-            let (t, ad) = ics_time(val);
+            let (t, ad) = ics_property_time(key, val);
             cur.start = t;
             cur.all_day = ad || key.contains("VALUE=DATE");
         } else if dentro && k == "DTEND" {
-            cur.end = ics_time(val).0;
+            cur.end = ics_property_time(key, val).0;
+        } else if dentro && k == "DURATION" {
+            duration = ics_duration(val);
         } else if dentro && k == "SUMMARY" {
             let mut t = String::new();
             let mut it = val.chars();
@@ -1415,7 +1468,7 @@ fn main() {
     t.insert("minid", f(12.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None));
     t.insert("miniw", f(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, C, None));
     set_bar_wanted(52.0);
-    let aq = semaforo::aqua();
+    let aq = comum::tema::vidro(); // Tahoe e Golden Gate: o desenho novo (barra unificada)
     if aq {
         a().tb = 112.0;
         a().side_w = 218.5;

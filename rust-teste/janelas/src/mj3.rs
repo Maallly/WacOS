@@ -16,7 +16,8 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                 let sc = scale(i.owner);
                 if i.custom {
                     // só as duas faixas pintadas; o resto deixa o clique passar para a barra do app (abas, arrastar)
-                    if p.x as f32 / sc < patch_left(i) || p.x as f32 / sc > (r.right - r.left) as f32 / sc - patch_r(i) {
+                    let pr = patch_r(i);
+                    if p.x as f32 / sc < patch_left(i) || (pr > 0.0 && p.x as f32 / sc > (r.right - r.left) as f32 / sc - pr) {
                         return LRESULT(HTCLIENT as isize);
                     }
                     return LRESULT(HTTRANSPARENT as isize);
@@ -74,6 +75,7 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                             if i.sobre != 0 {
                                 i.recap_ate = tick().wrapping_add(400); // e mais uma vez logo depois de sair (o realce apaga)
                             }
+                            i.foto_motivo = "realce do mouse ou ativou";
                             medir_barra(i);
                         }
                         _ => {
@@ -82,6 +84,12 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                                 (*ip).recap_on = false;
                             }
                         }
+                    }
+                    return LRESULT(0);
+                }
+                if w_.0 == 12 {
+                    if let Some(i) = inf {
+                        zen_compact_check(i);
                     }
                     return LRESULT(0);
                 }
@@ -102,6 +110,16 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     return LRESULT(0);
                 }
                 if let Some(i) = inf {
+                    // o dono some da captura (o "ocultar as janelas ao gravar" do OBS): a faixa herda a regra
+                    espelha_captura(i.owner, i.overlay);
+                    // o Shell fechou (ou caiu) e não voltou em 20 s: a janela volta a ser do Windows (os botões do Mac
+                    // ficavam depois de fechar o WacOS; Austin, Discord). Reiniciando, o Shell novo volta antes disso
+                    let undo = G_MSG_UNDO.load(Ordering::SeqCst);
+                    if undo != 0 && !G_PROPRIO.load(Ordering::SeqCst) && shell_sumiu() {
+                        let _ = KillTimer(h, 1);
+                        let _ = PostMessageW(i.owner, undo, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
                     if i.custom {
                         // barra_mac_propria desligado com a janela já pega: solta (o modo leve volta na próxima varredura)
                         let undo = G_MSG_UNDO.load(Ordering::SeqCst);
@@ -111,14 +129,34 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                             return LRESULT(0);
                         }
                         sample_bar(i);
+                        if !i.cromo && botoes_winui(i.owner, !i.recusa) {
+                            i.n_regiao += 1;
+                        }
                         // a faixa filha no topo das filhas do app (o Chromium cria as dele depois e elas ficavam por cima)
-                        if i.filho && visible(i.overlay) && GetWindow(i.owner, GW_CHILD).unwrap_or_default() != i.overlay {
+                        if i.filho && visible(i.overlay) && !faixa_no_topo(i) {
+                            i.n_topo += 1;
                             let _ = SetWindowPos(i.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         }
                         // onde ficam os botões: logo ao pegar a janela, depois de mudar de tamanho/ativar, e a cada 8 s ativa
-                        if i.layout_at == 0 || (i.active && tick().wrapping_sub(i.layout_at) > 8000) {
+                        // fora do Chromium a foto é da janela inteira (WinUI, UWP, Office): a barra deles quase não muda,
+                        // então a cada 30 s em vez de 8 s (a foto custava um engasgo no app)
+                        // recusada: confere de novo logo, mesmo sem foco (o Claude voltando ao tamanho grande ficava 18 s
+                        // sem os botões do Mac porque a 2ª medida pegou o app no meio do redesenho)
+                        let cada = match (i.recusa, i.cromo) {
+                            (true, true) => 3000,
+                            (true, false) => 10000,
+                            (false, true) => 8000,
+                            (false, false) => 30000,
+                        };
+                        // fora do Chromium a foto é a janela inteira (PrintWindow com o conteúdo do DWM), e no WinUI ela faz
+                        // a janela piscar: lá só mede quando pedido (aparecer, mudar de tamanho) ou recusada, sem a volta
+                        // periódica
+                        let periodica = i.cromo || i.recusa;
+                        if i.layout_at == 0 || (periodica && (i.active || i.recusa) && tick().wrapping_sub(i.layout_at) > cada) {
+                            i.foto_motivo = if i.layout_at == 0 { "pedida" } else if i.recusa { "recusada" } else { "periódica" };
                             medir_barra(i);
                         }
+                        diag_barra(i);
                     } else {
                         sample_caption(i);
                     }
@@ -153,8 +191,20 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     let _ = TrackMouseEvent(&mut t);
                     // o grupo movido (setas do Discord): o mouse vai para o app, que acende o botão no lugar de verdade
                     let (alvo, _) = alvo_movido(i, p);
-                    if alvo != 0 {
+                    // as cópias da direita (o ˅, o ⤢/▭ do Claude, a caixa de entrada do Discord) ficam em cima dos botões
+                    // do Windows desenhados pelo Chromium: o movimento repassado leva a posição real do ponteiro (a
+                    // dica e o realce do Chromium usam ela) e aparecia o "Close" com a ponta vermelha do Fechar. Lá o
+                    // realce é só o nosso véu; o clique continua indo para o botão de verdade (pelo ponto da mensagem)
+                    let repassa_mov = alvo == 1 || (alvo != 0 && !i.cromo);
+                    if repassa_mov {
                         repassa_grupo(i, p, WM_MOUSEMOVE);
+                    }
+                    // o véu acompanha o botão debaixo do ponteiro nas cópias largas (só repinta quando muda de lugar)
+                    if alvo >= 2 && (p.x - i.sobre_x).abs() >= 4 {
+                        i.sobre_x = p.x;
+                        if alvo == i.sobre && i.filho {
+                            paint(i);
+                        }
                     }
                     if alvo != i.sobre {
                         if i.sobre != 0 && alvo == 0 {
@@ -165,8 +215,10 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                             paint(i);
                         }
                     }
-                    // o realce do app na cópia: só liga o relógio se ainda não está correndo (o SetTimer o reiniciava)
-                    if i.filho && alvo != 0 {
+                    // o realce do app na cópia: só liga o relógio se ainda não está correndo (o SetTimer o reiniciava).
+                    // Só no Chromium: fora dele a foto é da janela inteira (PrintWindow com o conteúdo do DWM) e, a cada
+                    // 250 ms com o mouse no ícone/título do WhatsApp ou no menu do Proton VPN, a janela piscava
+                    if i.filho && i.cromo && repassa_mov {
                         i.recap_ate = tick().wrapping_add(400);
                         if !i.recap_on {
                             i.recap_on = true;
@@ -246,7 +298,10 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                         let duplo = agora.wrapping_sub(ultimo) <= GetDoubleClickTime() && (sp.x - onde.x).abs() <= GetSystemMetrics(SM_CXDOUBLECLK) && (sp.y - onde.y).abs() <= GetSystemMetrics(SM_CYDOUBLECLK);
                         *G_DUPLO.get() = (if duplo { 0 } else { agora }, sp);
                         if duplo {
-                            if i.style as u32 & WS_MAXIMIZEBOX.0 != 0 {
+                            if comum::ampliacao::duplo_clique_barra(i.owner, i.style as u32) {
+                                return LRESULT(0); // Mesa e Dock: preencher, minimizar ou nada
+                            }
+                            if i.style as u32 & WS_MAXIMIZEBOX.0 != 0 && !comum::ampliacao::alternar_cantos(i.owner, false) {
                                 let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE });
                             }
                             return LRESULT(0);
@@ -295,7 +350,9 @@ pub unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w_: WPARAM, l: LPARA
                     } else if k == 1 && st & WS_MINIMIZEBOX.0 != 0 {
                         let _ = ShowWindow(i.owner, SW_MINIMIZE);
                     } else if k == 2 && st & WS_MAXIMIZEBOX.0 != 0 && i.custom {
-                        let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE }); // (o Chromium ignora o SC_MAXIMIZE postado)
+                        if !comum::ampliacao::alternar_cantos(i.owner, false) {
+                            let _ = ShowWindow(i.owner, if zoomed(i.owner) { SW_RESTORE } else { SW_MAXIMIZE }); // (o Chromium ignora o SC_MAXIMIZE postado)
+                        }
                     } else if k == 2 && st & WS_MAXIMIZEBOX.0 != 0 {
                         toggle_zoom(i);
                     }
@@ -336,6 +393,11 @@ pub fn keep_above(i: &Info) {
                 continue;
             }
             let prev = GetWindow(h, GW_HWNDPREV).unwrap_or_default();
+            // logo abaixo de uma janela "sempre por cima" (o Dock, uma janela fixada) a camada viraria "sempre por cima"
+            // também, e com ela o app (Discord: Brave, WhatsApp e ChatGPT presos por cima de tudo, às vezes até depois de
+            // fechar o WacOS). A janela é a de cima da faixa normal: HWND_TOP põe a camada logo acima dela
+            let topo = |x: HWND| GetWindowLongW(x, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let prev = if !prev.0.is_null() && topo(prev) && !topo(h) { HWND::default() } else { prev };
             let _ = SetWindowPos(o, if prev.0.is_null() { HWND_TOP } else { prev }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
@@ -348,7 +410,7 @@ pub fn place_overlay(i: &mut Info) {
         if !GetPropW(i.owner, w!("MacJanelaPintando")).0.is_null() {
             return; // aparecendo: a barra espera a janela pintar
         }
-        let show = !(i.custom && i.recusa) && visible(i.owner) && !iconic(i.owner) && !fullscreen(i.owner) && !controles::is_alert(i.owner) && !taken_by_shell(i.owner);
+        let show = !(i.custom && (i.recusa || i.oculto_compact)) && visible(i.owner) && !iconic(i.owner) && !fullscreen(i.owner) && !controles::is_alert(i.owner) && !taken_by_shell(i.owner);
         // a faixa filha some e volta junto com a janela: minimizada, fica como está, e ao restaurar já está lá
         // (escondê-la e mostrá-la de novo depois fazia os botões do Windows piscarem; PR #263)
         if !show && i.filho && iconic(i.owner) && !(i.custom && i.recusa) {
@@ -503,13 +565,30 @@ pub fn sample_caption(i: &mut Info) {
         if GetForegroundWindow() != i.owner || iconic(i.owner) {
             return;
         }
+        // antes de o app pintar a janela, a tela ali ainda mostra o que está atrás dela: no diálogo de exportar do Ableton
+        // os clipes teal de trás viravam a cor da barra, do quadro e dos botões apagados (09/12/2026)
+        if i.pintou_at == 0 || tick().wrapping_sub(i.pintou_at) < 300 {
+            return;
+        }
         let c = client_origin(i.owner);
         let cr = client_rect(i.owner);
         if cr.right < 60 || cr.bottom < 30 {
             return;
         }
+        // a faixa dos botões do Mac (por cima) pode descer sobre o topo da área do app: lendo ali, a DLL relia a própria
+        // cor da barra e uma cor errada nunca mais saía. Lê logo abaixo dela
+        let mut y = c.y + 1;
+        if !i.overlay.0.is_null() && visible(i.overlay) {
+            let ov = win_rect(i.overlay);
+            if ov.left < c.x + cr.right && ov.right > c.x && ov.top <= y && ov.bottom > y {
+                y = ov.bottom + 1;
+            }
+        }
+        if y > c.y + cr.bottom - 8 {
+            return;
+        }
         let screen = GetDC(None);
-        let cor = strip_color(screen, c.x, c.y + 1, cr.right);
+        let cor = strip_color(screen, c.x, y, cr.right);
         ReleaseDC(None, screen);
         use_color(i, cor);
     }
@@ -583,7 +662,7 @@ pub fn sample_bar(i: &mut Info) {
             let estado = i.active as i32;
             // (200 ms depois de ativar/desativar: o app ainda repinta a barra na cor nova)
             let desde = tick().wrapping_sub(i.fast_until.wrapping_sub(700));
-            if i.cor_foto_ativa != estado && i.layout_at != 0 && desde > 200 {
+            if i.cromo && i.cor_foto_ativa != estado && i.layout_at != 0 && desde > 200 {
                 i.cor_foto_ativa = estado;
                 i.layout_at = 0; // a próxima volta do relógio mede pela foto do app, e as cores vêm junto
             }
@@ -636,6 +715,24 @@ pub fn sample_bar(i: &mut Info) {
         // dela (o Brave: a faixa atrás dos botões saía na cor da aba ativa, #39393B, e não na da barra, #1F1F23)
         let yl = (3.0 * sc) as i32;
         let linha: Vec<u32> = (lx..w_.min(lx + (24.0 * sc) as i32)).map(|x| at(x, yl)).collect();
+        // fora do Chromium a altura também é medida do lado esquerdo, logo depois da faixa, e vale a menor: no WhatsApp
+        // (WinUI) o cabeçalho da conversa aberta tem a cor da barra e a medida do lado direito descia até o limite de
+        // 48 pt; a faixa da esquerda cobria 10 px do topo do painel ao lado (o canto e a borda dele), um retângulo da
+        // cor da barra por cima do painel (07/12/2026)
+        let mut bar_h_esq = 0;
+        if i.custom && !i.cromo && ver_esq {
+            if let Some(cor) = mais_comum(&linha) {
+                if let Some(xl) = (lx..w_.min(lx + (24.0 * sc) as i32)).find(|&x| at(x, yl) == cor) {
+                    bar_h_esq = h;
+                    for y in y0..h {
+                        if !perto(at(xl, y), cor) && !perto(at(xl, y + 1), cor) {
+                            bar_h_esq = y;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         SelectObject(mem, old);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem);
@@ -645,23 +742,61 @@ pub fn sample_bar(i: &mut Info) {
         if !ver_dir {
             bar_h = if i.bar_cor > 0 { i.bar_cor } else { (32.0 * sc) as i32 }; // medida do lado direito: coberto, fica a de antes
         }
+        // (só se não for mais baixa que os botões do Windows do próprio app: mais baixa é um desenho do app na coluna
+        // medida, não o fim da barra)
+        if i.sem_botoes_dir {
+            // Zen Browser sem botões do Windows à direita: o topo direito é a página web, então a altura acompanha a linha superior da barra lateral
+            bar_h = (40.0 * sc) as i32;
+        } else if bar_h_esq > 0 && bar_h_esq >= i.botoes_h.max((30.0 * sc) as i32) && bar_h_esq < bar_h {
+            if i.bar_h_esq_avisada != bar_h_esq {
+                i.bar_h_esq_avisada = bar_h_esq;
+                conta(i.owner, &format!("altura da barra pela esquerda {} px (pela direita {})", bar_h_esq, bar_h));
+            }
+            bar_h = bar_h_esq;
+        }
         i.bar_cor = bar_h;
-        if i.bar_glyph != 0 {
+        if !i.sem_botoes_dir && i.bar_glyph != 0 {
             bar_h = i.bar_glyph; // a medida pelos botões do app vale mais (medir_barra)
         }
         let lc = if ver_esq { bgr_to_cor(left) } else { i.left_color };
         let rc = if ver_dir { bgr_to_cor(right) } else { i.right_color };
+        // a cor deste estado, já assentada (250 ms depois de ativar/desativar o app repintou), fica lembrada
+        let assentada = i.ativou_at == 0 || tick().wrapping_sub(i.ativou_at) > 250;
+        if ver_esq && ver_dir && assentada {
+            let k = i.active as usize;
+            if !i.cores_ok[k] || i.cores_mem[k] != (lc, rc) {
+                i.cores_mem[k] = (lc, rc);
+                i.cores_ok[k] = true;
+                cores_gravar(i.owner, i.active, (lc, rc));
+            }
+            // medida: a faixa ficou na cor certa já no quadro da troca, ou quanto tempo levou
+            if !i.cor_conferida {
+                i.cor_conferida = true;
+                // até a faixa mudar para a cor certa (a conferência em si só vem depois de o app assentar, 250 ms+)
+                let ms = tick().wrapping_sub(i.ativou_at);
+                let ms = if i.cor_mudou_at != 0 && (i.cor_mudou_at.wrapping_sub(i.ativou_at) as i32) >= 0 { i.cor_mudou_at.wrapping_sub(i.ativou_at) } else { ms };
+                if lc == i.left_color && rc == i.right_color && !(i.cor_mudou_at != 0 && (i.cor_mudou_at.wrapping_sub(i.ativou_at) as i32) > 0) {
+                    conta(i.owner, &format!("cor certa já ao {} (lembrada)", if i.active { "ativar" } else { "desativar" }));
+                } else {
+                    conta(i.owner, &format!("cor errada ao {}: certa {} ms depois", if i.active { "ativar" } else { "desativar" }, ms));
+                }
+            }
+        }
         if lc == i.left_color && rc == i.right_color && bar_h == i.bar_h {
             return;
         }
         if bar_h != i.bar_h {
             i.layout_at = 0; // outra altura de barra: mede de novo onde ficam os botões
         }
+        i.n_cor += 1;
+        i.cor_mudou_at = tick() | 1;
+        i.cor_ult = [i.left_color, lc, i.right_color, rc, i.bar_h as u32, bar_h as u32];
         i.left_color = lc;
         i.right_color = rc;
         i.bar_h = bar_h;
         i.dark = luma_escura(lc); // o fundo dos botões do Mac
     }
+    medir_botoes(i);
     place_overlay(i);
 }
 // ---- a medida da barra própria (botões do app, grupo movido, ˅ do Chrome)
@@ -735,10 +870,32 @@ pub fn medir_seta(i: &mut Info, at: &dyn Fn(i32, i32) -> u32, dist: &dyn Fn(u32,
         aj = *G_SETA_AJUSTE.get() + ((i.seta_x + i.seta_w) as f32 / sc + 7.0 - alvo);
     }
     let aj = aj.max(0.0f32);
-    if (aj - *G_SETA_AJUSTE.get()).abs() > 1.0 {
+    // com o mouse na linha das abas o realce da 1ª aba muda a medida do ˅: o ajuste só muda com o ponteiro fora dela.
+    // Maximizada, cada ajuste refaz a janela (restaurar e ampliar de novo) e o realce mudava a medida de novo: os
+    // botões do Mac e a área reservada sumiam com o mouse na 1ª aba (Discord, TON)
+    let parado = i.sobre != 0 || i.recap_on || ponteiro_na_barra(i);
+    if !parado && (aj - *G_SETA_AJUSTE.get()).abs() > 1.0 {
         *G_SETA_AJUSTE.get() = aj;
         lead_w_set(lead_w(i) - aj);
         i.remedir = true; // mede de novo depois de o Chrome refazer a linha
         refaz_barra(i.owner);
     }
+}
+/// sem o Shell (ShellMensagens) e sem o WacOSTitleBars (WacOSBarrasDeTitulo) há mais de 20 s? Confere no máximo a cada
+/// 2 s, para o processo todo
+pub fn shell_sumiu() -> bool {
+    static VISTO_AT: AtomicU32 = AtomicU32::new(0);
+    static SEM_DESDE: AtomicU32 = AtomicU32::new(0);
+    let agora = tick() | 1;
+    let v = VISTO_AT.load(Ordering::Relaxed);
+    if v == 0 || agora.wrapping_sub(v) >= 2000 {
+        VISTO_AT.store(agora, Ordering::Relaxed);
+        if find_window("ShellMensagens").is_some() || find_window("WacOSBarrasDeTitulo").is_some() {
+            SEM_DESDE.store(0, Ordering::Relaxed);
+        } else if SEM_DESDE.load(Ordering::Relaxed) == 0 {
+            SEM_DESDE.store(agora, Ordering::Relaxed);
+        }
+    }
+    let s = SEM_DESDE.load(Ordering::Relaxed);
+    s != 0 && agora.wrapping_sub(s) > 20_000
 }

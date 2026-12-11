@@ -19,7 +19,10 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 # genérico, o nome da conta do Windows não vai no pacote (o tools\empacotar.ps1 recusa o pacote se achar)
 # +crt-static: o runtime do Visual C++ (VCRUNTIME140.dll) vai dentro de cada .exe/.dll; num Windows recém-formatado,
 # sem o Visual C++ Redistributable, nem o instalador abria. (O UCRT, api-ms-win-crt-*, já vem no Windows 10/11.)
-$env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user -C target-feature=+crt-static"
+# CARGO_ENCODED_RUSTFLAGS (separados por 0x1F): no RUSTFLAGS o cargo separa por espaço, e uma conta com espaço no nome
+# (C:\Users\Nome Sobrenome) partia o --remap-path-prefix ao meio e o build nem começava
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user", '-C', 'target-feature=+crt-static') -join [char]0x1F
 if ($Unica) { $env:WACOS_EDICAO_UNICA = '1'; $env:CARGO_TARGET_DIR = $tgt }
 else { Remove-Item Env:WACOS_EDICAO_UNICA -ErrorAction SilentlyContinue; Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
 
@@ -65,7 +68,11 @@ $d64 = Join-Path $tgt $sdll
 $t32 = Join-Path $tgt "i686-pc-windows-msvc\$sdll"
 $bin = Join-Path $dist 'bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
-Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { -not ($Unica -and $_.Name -eq 'WacOSTroca.exe') } | Copy-Item -Destination $bin -Force  # na única não há outra edição para trocar
+# fora da release (-Unica): o WacOSTroca (não há outra edição para trocar) e os apps que ainda não estão prontos.
+# O Safari (07/12/2026, decisão do usuário) fica fora até ficar pronto; para voltar, tire-o de $foraDaRelease.
+$foraDaRelease = @('WacOSTroca.exe', 'WacOSSafari.exe')
+Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { -not ($Unica -and $foraDaRelease -contains $_.Name) } | Copy-Item -Destination $bin -Force
+if ($Unica) { foreach ($n in $foraDaRelease) { Remove-Item (Join-Path $bin $n) -Force -ErrorAction SilentlyContinue } }
 Copy-Item (Join-Path $d64 'WacOSWindow.dll') $bin -Force
 Copy-Item (Join-Path $d64 'DialogoMac.dll') $bin -Force
 Copy-Item (Join-Path $t32 'WacOSWindow.dll') (Join-Path $bin 'WacOSWindow32.dll') -Force
@@ -93,6 +100,13 @@ foreach ($d in @(@("$cpp\icones", 'icones'), @("$repo\icones", 'icones'), @("$pr
     if (Test-Path $d[0]) {
         New-Item -ItemType Directory -Force $alvo | Out-Null
         robocopy $d[0] $alvo /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    }
+}
+# Limpeza: cada mudança de feature do crate windows gera uma cópia nova (~600 MB) em <perfil>\build\windows\<hash>
+# e o cargo nunca apaga as velhas (35 cópias = 16 GB em 09/12). Fica só com as 2 mais recentes de cada perfil.
+foreach ($w in @(Get-ChildItem $tgt -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'build\windows' } | Where-Object { Test-Path $_ })) {
+    Get-ChildItem $w -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip 2 | ForEach-Object {
+        Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue
     }
 }
 $sha = (git -C $repo rev-parse --short HEAD).Trim()

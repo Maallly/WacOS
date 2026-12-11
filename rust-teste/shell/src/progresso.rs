@@ -154,6 +154,8 @@ struct S {
     s: ui::GpuSurface,
     hook: HWINEVENTHOOK,
     hook_fg: HWINEVENTHOOK,
+    /// GitHub #199: as operações do próprio Shell (Lixeira da mesa e do Dock), que o gancho acima pula
+    hook_proprio: HWINEVENTHOOK,
     loc_hooks: BTreeMap<u32, HWINEVENTHOOK>,
     rows: Vec<Row>,
     seen: HashSet<String>,
@@ -611,7 +613,7 @@ fn hit_test(x: f32, y: f32) -> i32 {
 fn trimmed(size: f32, wt: DWRITE_FONT_WEIGHT, a: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
     let tf = ui::format(size, wt, false, a);
     unsafe {
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         if let Ok(sign) = ui::dw().CreateEllipsisTrimmingSign(&tf) {
             let _ = tf.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign);
         }
@@ -668,8 +670,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
                 // o "x" aparece com o mouse em cima, como no Mac
                 br.SetColor(&col(0.30, 0.0, 0.0, 0.8));
                 let q = d * 0.2;
-                dc.DrawLine(pt(e.point.x - q, e.point.y - q), pt(e.point.x + q, e.point.y + q), &br, 1.2, None);
-                dc.DrawLine(pt(e.point.x - q, e.point.y + q), pt(e.point.x + q, e.point.y - q), &br, 1.2, None);
+                draw_strokes(dc, &br, &[(pt(e.point.x - q, e.point.y - q), pt(e.point.x + q, e.point.y + q)), (pt(e.point.x - q, e.point.y + q), pt(e.point.x + q, e.point.y - q))], 1.2, None);
             }
         }
     }
@@ -733,8 +734,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
             br.SetColor(&if dark { col(0.12, 0.12, 0.13, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
             if b == 1 {
                 let q = rad * 0.38;
-                dc.DrawLine(pt(c.x - q, c.y - q), pt(c.x + q, c.y + q), &br, 1.6, None);
-                dc.DrawLine(pt(c.x - q, c.y + q), pt(c.x + q, c.y - q), &br, 1.6, None);
+                draw_strokes(dc, &br, &[(pt(c.x - q, c.y - q), pt(c.x + q, c.y + q)), (pt(c.x - q, c.y + q), pt(c.x + q, c.y - q))], 1.6, None);
             } else if r.paused {
                 // continuar: triângulo
                 if let Ok(g) = ui::d2d().CreatePathGeometry() {
@@ -931,7 +931,7 @@ fn pergunta_do_mac(sn: &WinSnap) -> bool {
     let titulo = if nome.is_empty() { tr("Já existe um item com este nome neste local.") } else { format!("{}{nome}{}", tr("Já existe um item chamado “"), tr("” neste local.")) };
     let info = if mover { tr("Deseja substituí-lo pelo que você está movendo?") } else { tr("Deseja substituí-lo pelo que você está copiando?") };
     let (win, tile, ch) = (t.win, t.id.clone(), chave.clone());
-    let ok = alertas::escolher(
+    let ok = alertas::escolher_largo(
         &titulo,
         &info,
         &tr("Substituir"),
@@ -941,7 +941,7 @@ fn pergunta_do_mac(sn: &WinSnap) -> bool {
             perguntados().insert(ch, unsafe { GetTickCount() }.max(1));
             command(win, &tile, if r == 1 { "IdTileKeepSource" } else if r == 2 { "IdTileKeepDest" } else { "eltCancelButton" });
         }),
-        "pack:Finder",
+        &format!("doc:{nome}"),
     );
     if !ok {
         return false;
@@ -1247,6 +1247,11 @@ pub fn create(hi: HINSTANCE) -> bool {
         std::thread::spawn(worker);
         st.hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
         st.hook_fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
+        if shell::sem_proprio() != 0 {
+            // GitHub #199: mandar para a Lixeira pela mesa ou pelo Dock abre a janela de progresso aqui dentro do Shell
+            // (as operações rodam numa thread própria, a interface segue livre para trocar ela pela do Mac)
+            st.hook_proprio = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_event), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+        }
         // as que já estavam abertas quando o Shell começou
         let _ = EnumWindows(Some(ja_abertas_cb), LPARAM(0));
     }
@@ -1255,7 +1260,7 @@ pub fn create(hi: HINSTANCE) -> bool {
 pub fn stop() {
     let st = s();
     unsafe {
-        for hk in [&mut st.hook, &mut st.hook_fg] {
+        for hk in [&mut st.hook, &mut st.hook_fg, &mut st.hook_proprio] {
             if !hk.is_invalid() {
                 let _ = UnhookWinEvent(*hk);
                 *hk = HWINEVENTHOOK::default();
@@ -1284,8 +1289,8 @@ pub fn foto(tela_w: f32, tela_h: f32) {
     let st = s();
     st.foto = true;
     st.visible = true;
-    let t1 = Tile { start: "Copying 3 items from ".into(), from: "Downloads".into(), to: "Documentos".into(), summary: "44% complete".into(), time: "About 3 minutes".into(), remaining: "2 (509 MB)".into(), pause_name: "Pause".into(), ..Default::default() };
-    let t2 = Tile { start: "Moving 1 item from ".into(), from: "Mesa".into(), to: "Projetos".into(), item: "Relatorio.pdf".into(), ..Default::default() };
+    let t1 = Tile { start: "Copying 3 items from ".into(), from: "Downloads".into(), to: tr("Documentos"), summary: "44% complete".into(), time: "About 3 minutes".into(), remaining: "2 (509 MB)".into(), pause_name: "Pause".into(), ..Default::default() };
+    let t2 = Tile { start: "Moving 1 item from ".into(), from: tr("Mesa"), to: tr("Projetos"), item: "Relatorio.pdf".into(), ..Default::default() };
     st.rows = vec![make_row(&t1), make_row(&t2)];
     for r in st.rows.iter_mut() {
         r.shown = r.pct.max(0.0);

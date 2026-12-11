@@ -104,7 +104,7 @@ const FUNCOES: &str = r#"
 function Log($m) { Add-Content -Encoding utf8 (Join-Path $Dados 'beta.log') ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) }
 # processos de uma edição: o exe na pasta dela, ou o rundll32 com a DLL de 32 bits de lá (menos este WacOSTroca)
 function Procs($pasta) { @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $Eu -and ("$($_.ExecutablePath)" -like "$pasta\*" -or ($_.Name -eq 'rundll32.exe' -and "$($_.CommandLine)" -like "*$pasta\*")) }) }
-function ShellDe($pasta) { @(Procs $pasta | Where-Object { $_.Name -eq 'WacOSShell.exe' -and "$($_.CommandLine)" -notmatch '--mesa-vigia|--foto|--sair' }) }
+function ShellDe($pasta) { @(Procs $pasta | Where-Object { $_.Name -eq 'WacOSShell.exe' -and "$($_.CommandLine)" -notmatch '--mesa-vigia|--teclado-vigia|--foto|--sair' }) }
 # a DialogoMac (64 e 32 bits) e o Winlogon Shell: só se apontam para a pasta $de
 function Reaponta($de, $para) {
   foreach ($raiz in 'HKCU:\Software\Classes\CLSID', 'HKCU:\Software\Classes\WOW6432Node\CLSID') {
@@ -336,10 +336,14 @@ fn vigia() -> i32 {
 fn instalar() -> i32 {
     log("=== instalar: começo");
     let r = ps(r#"if (@(Procs $Rust).Count) { 'aberta'; return }
-$api = 'https://gitlab.com/renzyx/WacOS/-/raw/main/atualizacao.json'
 $tmp = Join-Path $env:TEMP ('wacos-rust-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
-  $j = & curl.exe -sL -H 'User-Agent: WacOS' $api | ConvertFrom-Json
+  # primeiro a release mais nova do GitHub; sem resposta ou sem release, o atualizacao.json do GitLab
+  $j = $null
+  foreach ($api in 'https://api.github.com/repos/renzyxreal/WacOS/releases/latest', 'https://gitlab.com/renzyx/WacOS/-/raw/main/atualizacao.json') {
+    try { $j = & curl.exe -sL -H 'User-Agent: WacOS' $api | ConvertFrom-Json } catch { $j = $null }
+    if ($j -and $j.tag_name) { break }
+  }
   $a = @($j.assets | Where-Object { $_.name -like 'WacOS-Rust*.zip' }) | Select-Object -First 1
   if (-not $a) { 'sem-asset'; return }
   & curl.exe -sL -o "$tmp\p.zip" $a.browser_download_url

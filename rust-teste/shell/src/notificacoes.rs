@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -21,9 +22,10 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::System::Com::*;
+use comum::windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_DWORD};
 use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -71,9 +73,97 @@ const WM_NC_FRAME: u32 = WM_APP + 90;
 const WM_NC_DATA: u32 = WM_APP + 91;
 const WM_NC_NEW: u32 = WM_APP + 92;
 const WM_NC_BFRAME: u32 = WM_APP + 93;
+const WM_NC_VEIL_CLICK: u32 = WM_APP + 94;
 const T_TICK: usize = 1;
 const T_FOCO: usize = 2;
 const T_ANIM: usize = 3;
+const T_WIN: usize = 4;
+// pedido de 07/12/2026 (2ª rodada): o Win com a Central aberta. Com ela em foco o gancho do teclado não vê as teclas;
+// fechar a Central no Win (1ª rodada) impedia tirar print dela aberta. Agora a Central só sai da FRENTE: a frente vai para
+// a janela que estava antes dela (o gancho volta a ver as teclas) e ela continua visível. Win sozinho → a ação do Win
+// (Launchpad/Spotlight) e a Central fecha; Win+Shift+S/3/4 → a Captura do WacOS pega a Central aberta e, quando a captura
+// termina, a Central volta a ter o foco
+static WIN_EST: AtomicU32 = AtomicU32::new(0); // 0 nada; 1 Win apertado; 2 soltou; 3 a captura está na frente
+static WIN_COMBO: AtomicU32 = AtomicU32::new(0);
+static WIN_T: AtomicU32 = AtomicU32::new(0);
+static WIN_ALVO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WIN_ANTES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+fn tecla_desce(v: VIRTUAL_KEY) -> bool {
+    unsafe { comum::windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(v.0 as i32) as u16 & 0x8000 != 0 }
+}
+fn win_solta_frente(h: HWND) {
+    unsafe {
+        let mut alvo = HWND(WIN_ANTES.load(Ordering::Relaxed) as *mut c_void);
+        let mut pid = 0;
+        if !alvo.0.is_null() {
+            GetWindowThreadProcessId(alvo, Some(&mut pid));
+        }
+        if alvo.0.is_null() || !IsWindowVisible(alvo).as_bool() || pid == GetCurrentProcessId() {
+            alvo = GetShellWindow();
+        }
+        WIN_ALVO.store(alvo.0 as isize, Ordering::Relaxed);
+        WIN_COMBO.store(0, Ordering::Relaxed);
+        WIN_EST.store(1, Ordering::Relaxed);
+        let _ = SetForegroundWindow(alvo);
+        SetTimer(h, T_WIN, 40, None);
+    }
+}
+fn win_fim(h: HWND, volta: bool) {
+    WIN_EST.store(0, Ordering::Relaxed);
+    unsafe {
+        let _ = KillTimer(h, T_WIN);
+        if volta && n().open {
+            let _ = SetForegroundWindow(h);
+            let _ = SetFocus(h);
+        }
+    }
+}
+fn win_vigia(h: HWND) {
+    if !n().open {
+        WIN_EST.store(0, Ordering::Relaxed);
+        unsafe {
+            let _ = KillTimer(h, T_WIN);
+        }
+        return;
+    }
+    let agora = unsafe { GetTickCount() };
+    let win = tecla_desce(VK_LWIN) || tecla_desce(VK_RWIN);
+    let f = unsafe { GetForegroundWindow() };
+    let cls = shell::class_name(f);
+    match WIN_EST.load(Ordering::Relaxed) {
+        1 => {
+            if tecla_desce(VK_SHIFT) || tecla_desce(VK_CONTROL) || tecla_desce(VK_MENU) {
+                WIN_COMBO.store(1, Ordering::Relaxed);
+            }
+            if !win {
+                WIN_EST.store(2, Ordering::Relaxed);
+                WIN_T.store(agora, Ordering::Relaxed);
+            }
+        }
+        2 => {
+            let dt = agora.wrapping_sub(WIN_T.load(Ordering::Relaxed));
+            if cls.contains("Captura") {
+                WIN_EST.store(3, Ordering::Relaxed);
+            } else if f == h {
+                win_fim(h, false);
+            } else if WIN_COMBO.load(Ordering::Relaxed) == 0 {
+                // Win sozinho: o gancho abre a ação do Win; a Central sai
+                log!("notificações: fechou (tecla Windows)");
+                win_fim(h, false);
+                close("tecla Windows");
+            } else if dt > 2500 || (f.0 as isize != WIN_ALVO.load(Ordering::Relaxed) && dt > 300) {
+                // atalho sem captura (ou ela não veio): a Central volta para a frente
+                win_fim(h, true);
+            }
+        }
+        _ => {
+            // a captura na frente: espera ela sair
+            if !cls.contains("Captura") {
+                win_fim(h, true);
+            }
+        }
+    }
+}
 const T_BANNER: usize = 2;
 const MAX_BANS: usize = 3;
 const BAN_GAP: f32 = 8.0;
@@ -122,12 +212,13 @@ struct LogoPx {
 }
 struct Dados {
     data: Vec<Note>,
+    avisos: Vec<Note>,
     logos: BTreeMap<String, LogoPx>,
     to_remove: Vec<u32>,
     access: i32,
     wake: bool,
 }
-static DADOS: Mutex<Dados> = Mutex::new(Dados { data: Vec::new(), logos: BTreeMap::new(), to_remove: Vec::new(), access: -1, wake: false });
+static DADOS: Mutex<Dados> = Mutex::new(Dados { data: Vec::new(), avisos: Vec::new(), logos: BTreeMap::new(), to_remove: Vec::new(), access: -1, wake: false });
 static CV: Condvar = Condvar::new();
 static RAPIDO_ATE: AtomicU32 = AtomicU32::new(0);
 static WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -205,17 +296,32 @@ fn parse(n: &UserNotification) -> Note {
     x
 }
 fn worker() {
+    const INTERVALO_MINIMO: Duration = Duration::from_millis(400);
     let l = UserNotificationListener::Current().ok();
     let mut last_sig = String::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     let mut first = true;
     // notificações já lidas, por id: só as novas são lidas (ler o XML de todas a cada segundo era o grosso do gasto)
     let mut parsed: HashMap<u32, Note> = HashMap::new();
+    let mut proxima_leitura = Instant::now();
     loop {
-        let rm = std::mem::take(&mut DADOS.lock().unwrap().to_remove);
+        // Vários eventos de toast podem acordar o worker antes do temporizador. Agrupa as leituras
+        // na mesma cadência do modo rápido para não saturar o serviço de notificações do Windows.
+        if let Some(restante) = proxima_leitura.checked_duration_since(Instant::now()) {
+            std::thread::sleep(restante);
+        }
+        proxima_leitura = Instant::now() + INTERVALO_MINIMO;
+        let rm = {
+            let mut d = DADOS.lock().unwrap();
+            let all_rm = std::mem::take(&mut d.to_remove);
+            d.avisos.retain(|a| !all_rm.contains(&a.id));
+            all_rm
+        };
         if let Some(l) = &l {
             for id in rm {
-                let _ = l.RemoveNotification(id);
+                if id < AVISO_ID {
+                    let _ = l.RemoveNotification(id);
+                }
             }
         }
         let mut access = 0;
@@ -235,10 +341,13 @@ fn worker() {
                     let mut still = HashMap::new();
                     for n in list {
                         let nid = n.Id().unwrap_or(0);
+                        let ctime = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
                         if let Some(x) = parsed.remove(&nid) {
-                            notes.push(x.clone());
-                            still.insert(nid, x);
-                            continue;
+                            if x.time == ctime {
+                                notes.push(x.clone());
+                                still.insert(nid, x);
+                                continue;
+                            }
                         }
                         let x = parse(&n);
                         let known = DADOS.lock().unwrap().logos.contains_key(&x.aumid);
@@ -260,44 +369,56 @@ fn worker() {
                     parsed = still;
                 }
             }
-            let fresh = notes.iter().filter(|n| !first && !seen.contains(&n.id)).max_by_key(|n| n.time).map(|n| n.id);
+            let mut fresh_notes: Vec<(i64, u32)> = notes.iter().filter(|n| !first && !seen.contains(&n.id)).map(|n| (n.time, n.id)).collect();
+            fresh_notes.sort_by_key(|&(t, _)| t);
             seen = notes.iter().map(|n| n.id).collect();
             first = false;
-            if let Some(fid) = fresh {
+            if !fresh_notes.is_empty() {
                 {
                     let mut d = DADOS.lock().unwrap();
-                    d.data = notes.clone();
+                    let mut combined = notes.clone();
+                    combined.extend(d.avisos.clone());
+                    d.data = combined;
+                    DATA_REV.fetch_add(1, Ordering::Relaxed);
                     d.access = access;
                     for (a, p) in &logos {
                         d.logos.insert(a.clone(), p.clone());
                     }
                 }
-                wnd_post(WM_NC_NEW, fid as isize);
+                for (_, fid) in fresh_notes {
+                    wnd_post(WM_NC_NEW, fid as isize);
+                }
             }
         }
-        let sig = format!("{access}:{}", notes.iter().map(|n| n.id.to_string()).collect::<Vec<_>>().join(","));
+        let sig = format!("{access}:{}:{}", notes.iter().map(|n| n.id.to_string()).collect::<Vec<_>>().join(","), DADOS.lock().unwrap().avisos.len());
         let changed = sig != last_sig || !logos.is_empty();
         last_sig = sig;
         if changed {
             {
                 let mut d = DADOS.lock().unwrap();
-                d.data = notes;
+                let mut combined = notes;
+                combined.extend(d.avisos.clone());
+                d.data = combined;
+                DATA_REV.fetch_add(1, Ordering::Relaxed);
                 d.access = access;
                 d.logos.extend(logos);
             }
             wnd_post(WM_NC_DATA, 0);
         }
-        // painel aberto: 1 s; toast novo na tela: 0,4 s por 3 s; fora isso, 10 s (cada leitura monta TODAS de novo)
-        let mut espera = 10000u64;
+        // Cada leitura remonta toda a lista. Sem os toasts do Windows e os banners do Mac, ainda
+        // atualiza os selos do Dock, mas consulta com menos frequência em repouso.
         let w = WND.load(Ordering::Relaxed);
-        if w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() } {
-            espera = 1000;
-        }
-        if (RAPIDO_ATE.load(Ordering::Relaxed).wrapping_sub(unsafe { GetTickCount() }) as i32) > 0 {
-            espera = 400;
-        }
+        let espera = if (RAPIDO_ATE.load(Ordering::Relaxed).wrapping_sub(unsafe { GetTickCount() }) as i32) > 0 {
+            INTERVALO_MINIMO
+        } else if w != 0 && unsafe { IsWindowVisible(HWND(w as *mut c_void)).as_bool() } {
+            Duration::from_secs(1)
+        } else if !banners_on() && !crate::central::toasts_do_windows_ligados() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(10)
+        };
         let g = DADOS.lock().unwrap();
-        let (mut g, _) = CV.wait_timeout_while(g, std::time::Duration::from_millis(espera), |d| !d.wake).unwrap();
+        let (mut g, _) = CV.wait_timeout_while(g, espera, |d| !d.wake).unwrap();
         g.wake = false;
     }
 }
@@ -449,6 +570,7 @@ struct N {
     hover: String,
     hover_part: String,
     expanded_at: u32,
+    expanded_group: String,
     fundo_claro: bool,
     host_panel: GlassHost,
     host_banner: GlassHost,
@@ -513,6 +635,7 @@ fn n() -> &'static mut N {
         hover: String::new(),
         hover_part: String::new(),
         expanded_at: 0,
+        expanded_group: String::new(),
         fundo_claro: false,
         host_panel: GlassHost::default(),
         host_banner: GlassHost::default(),
@@ -577,6 +700,7 @@ fn remove_ids(ids: &[u32]) {
             d.to_remove.push(id);
             d.data.retain(|x| x.id != id);
         }
+        DATA_REV.fetch_add(1, Ordering::Relaxed);
     }
     wake();
     rebuild();
@@ -728,7 +852,9 @@ fn glass_end() {
         unsafe {
             let _ = GetClientRect(st.back, &mut wr);
         }
-        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 0.0);
+        // cartões com texto: piso de tinta e um desfoque leve, como a Central de Controle (4,5); com 0 a tinta baixa
+        // deixava o texto em cima do app de trás, com 20 o vidro real virava fosco chapado (sem clareza nem refração)
+        backdrop::set_pieces(st.back, wr.right as f32, wr.bottom as f32, &st.pecas, st.peca_tinta, 5.0);
         st.pecas.clear();
         return;
     }
@@ -738,6 +864,137 @@ fn glass_end() {
     let h = host();
     for g in h.pool.iter().skip(h.used) {
         let _ = g.outer.SetIsVisible(false);
+    }
+}
+// ---- véu suave atrás da Central de Notificações (desfoque leve + degradê suave na borda esquerda)
+struct Veil {
+    w: HWND,
+    target: Option<DesktopWindowTarget>,
+    root: Option<ContainerVisual>,
+    blur_mask: Option<CompositionMaskBrush>,
+    tint: Option<CompositionColorBrush>,
+}
+static VEIL: Global<Veil> = Global::new(Veil {
+    w: HWND(std::ptr::null_mut()),
+    target: None,
+    root: None,
+    blur_mask: None,
+    tint: None,
+});
+unsafe extern "system" fn veil_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN {
+        let _ = PostMessageW(n().wnd, WM_NC_VEIL_CLICK, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    DefWindowProcW(h, m, w, l)
+}
+fn veil_enabled() -> bool {
+    shell::setting("notificacoes_veu", "0") == "1" && !liquid::leopard() && !backdrop::current().reduce && !backdrop::sem_transparencia()
+}
+fn veil_create(hi: HINSTANCE) {
+    let v = VEIL.get();
+    unsafe {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(veil_proc), hInstance: hi, lpszClassName: w!("ShellNotificacoesVeu"), ..Default::default() });
+        v.w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("ShellNotificacoesVeu"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
+        if v.w.0.is_null() {
+            return;
+        }
+        let corner = 1u32;
+        let _ = DwmSetWindowAttribute(v.w, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
+        let none = 0xFFFF_FFFEu32;
+        let _ = DwmSetWindowAttribute(v.w, DWMWINDOWATTRIBUTE(34), &none as *const _ as *const c_void, 4);
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(v.w, DWMWINDOWATTRIBUTE(17), &on as *const _ as *const c_void, 4);
+    }
+    apps::ours().push(v.w);
+    let r = (|| -> Result<()> {
+        let comp = backdrop::compositor().ok_or(Error::from(E_FAIL))?;
+        let interop: ICompositorDesktopInterop = comp.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(v.w, false)? };
+        let root = comp.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        root.SetOpacity(0.0)?;
+        let make_mask = || -> Result<CompositionLinearGradientBrush> {
+            let lg = comp.CreateLinearGradientBrush()?;
+            lg.SetStartPoint(Vector2 { X: 0.0, Y: 0.5 })?;
+            lg.SetEndPoint(Vector2 { X: 1.0, Y: 0.5 })?;
+            for (o, a) in [(0.0, 0.0f32), (0.18, 0.45), (0.36, 0.92), (0.52, 1.0), (1.0, 1.0)] {
+                lg.ColorStops()?.Append(&comp.CreateColorGradientStopWithOffsetAndColor(o, Color { A: (a * 255.0).round() as u8, R: 255, G: 255, B: 255 })?)?;
+            }
+            Ok(lg)
+        };
+        let blur = comp.CreateSpriteVisual()?;
+        blur.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let mb = comp.CreateMaskBrush()?;
+        if let Some(f) = backdrop::soft_blur(9.0) {
+            mb.SetSource(&f)?;
+        }
+        mb.SetMask(&make_mask()?)?;
+        blur.SetBrush(&mb)?;
+        root.Children()?.InsertAtTop(&blur)?;
+
+        let tv = comp.CreateSpriteVisual()?;
+        tv.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let t_brush = comp.CreateColorBrushWithColor(Color { A: 30, R: 14, G: 14, B: 16 })?;
+        let t_mask = comp.CreateMaskBrush()?;
+        t_mask.SetSource(&t_brush)?;
+        t_mask.SetMask(&make_mask()?)?;
+        tv.SetBrush(&t_mask)?;
+        root.Children()?.InsertAtTop(&tv)?;
+
+        target.SetRoot(&root)?;
+        v.target = Some(target);
+        v.root = Some(root);
+        v.blur_mask = Some(mb);
+        v.tint = Some(t_brush);
+        Ok(())
+    })();
+    if let Err(e) = r {
+        log!("notificações: véu indisponível (0x{:08X})", e.code().0 as u32);
+    }
+}
+fn veil_update_style() {
+    let v = VEIL.get();
+    if let Some(t) = &v.tint {
+        let c = if ui::dark() { Color { A: 32, R: 12, G: 12, B: 15 } } else { Color { A: 26, R: 245, G: 245, B: 248 } };
+        let _ = t.SetColor(c);
+    }
+    if let Some(mb) = &v.blur_mask {
+        if let Some(f) = backdrop::soft_blur(9.0) {
+            let _ = mb.SetSource(&f);
+        }
+    }
+}
+fn veil_show(mon: HMONITOR, mi: &MONITORINFO, top: i32, col_w_px: i32, k: f32, below: HWND) {
+    let v = VEIL.get();
+    if v.root.is_none() || !veil_enabled() {
+        veil_hide();
+        return;
+    }
+    veil_update_style();
+    let feather = (160.0 * k).round() as i32;
+    let max_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(col_w_px);
+    let vw = (col_w_px + feather).min(max_w);
+    let vx = mi.rcMonitor.right - vw;
+    let bottom = (mi.rcMonitor.bottom - menubar::reserved_bottom(mon)).max(top + 100);
+    unsafe {
+        let _ = SetWindowPos(v.w, below, vx, top, vw, bottom - top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+fn veil_opacity(o: f32) {
+    if let Some(r) = &VEIL.get().root {
+        let _ = r.SetOpacity(o.clamp(0.0, 1.0));
+    }
+}
+fn veil_hide() {
+    let w = VEIL.get().w;
+    if !w.0.is_null() {
+        unsafe {
+            let _ = ShowWindow(w, SW_HIDE);
+        }
     }
 }
 // ================= cores
@@ -763,7 +1020,7 @@ fn colors() -> Pal {
         return if dark {
             p([col(0.10, 0.10, 0.11, 0.40), col(0.16, 0.16, 0.17, 0.36), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.62), col(1.0, 1.0, 1.0, 0.10), col(0.24, 0.24, 0.25, 0.98), col(1.0, 1.0, 1.0, 0.85), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.97)])
         } else {
-            p([col(1.0, 1.0, 1.0, 0.50), col(1.0, 1.0, 1.0, 0.42), col(0.0, 0.0, 0.0, 0.88), col(0.0, 0.0, 0.0, 0.55), col(1.0, 1.0, 1.0, 0.45), col(0.98, 0.98, 0.98, 0.98), col(0.0, 0.0, 0.0, 0.62), col(0.0, 0.0, 0.0, 0.07), col(1.0, 1.0, 1.0, 0.97)])
+            p([col(0.98, 0.98, 0.99, 0.56), col(0.98, 0.98, 0.99, 0.48), col(0.0, 0.0, 0.0, 0.88), col(0.0, 0.0, 0.0, 0.55), col(1.0, 1.0, 1.0, 0.45), col(0.98, 0.98, 0.98, 0.98), col(0.0, 0.0, 0.0, 0.62), col(0.0, 0.0, 0.0, 0.07), col(1.0, 1.0, 1.0, 0.97)])
         };
     }
     if dark {
@@ -822,7 +1079,7 @@ fn fmt(size: f32, wt: DWRITE_FONT_WEIGHT, family: Option<&str>, wrap: bool) -> I
         None => ui::fmt(size, wt),
     };
     unsafe {
-        let _ = tf.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = comum::cjk::quebrar(&tf, if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let ell = ui::dw().CreateEllipsisTrimmingSign(&tf).ok();
         let t = DWRITE_TRIMMING { granularity: if wrap { DWRITE_TRIMMING_GRANULARITY_WORD } else { DWRITE_TRIMMING_GRANULARITY_CHARACTER }, delimiter: 0, delimiterCount: 0 };
         let _ = tf.SetTrimming(&t, ell.as_ref());
@@ -842,7 +1099,7 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, s: &str, tf: 
     if s.is_empty() {
         return;
     }
-    let _ = tf.SetTextAlignment(al);
+    let _ = comum::cjk::alinhar(tf, al);
     let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let w_ = w(s);
     if shadow {
@@ -1004,23 +1261,33 @@ fn layout() -> Vec<El> {
         out.push(p);
         y += PILL_H + GROUP_GAP;
     }
-    // widgets em linhas de 344 (pequeno 164 × 164, médio 344 × 164)
+    // widgets em linhas de 344 (pequeno 164 × 164, médio 344 × 164); linha com um único widget estreito fica centralizada
     y += 6.0;
-    let (mut x, mut row_h) = (0.0f32, 0.0f32);
-    for (i, w_) in st.widgets.iter().enumerate() {
-        if x > 0.0 && x + w_.w > CARD_W + 0.5 {
-            y += row_h + WIDGET_GAP;
-            x = 0.0;
-            row_h = 0.0;
+    let mut i = 0usize;
+    while i < st.widgets.len() {
+        let mut row_w = 0.0f32;
+        let mut row_h = 0.0f32;
+        let mut end = i;
+        while end < st.widgets.len() {
+            let w_ = &st.widgets[end];
+            let next_w = if end == i { w_.w } else { row_w + WIDGET_GAP + w_.w };
+            if end > i && next_w > CARD_W + 0.5 {
+                break;
+            }
+            row_w = next_w;
+            row_h = row_h.max(w_.h);
+            end += 1;
         }
-        let mut e = El::new(format!("w:{i}"), Kind::Widget, rf(x, y, x + w_.w, y + w_.h), Act::Widget);
-        e.widget = i as i32;
-        out.push(e);
-        x += w_.w + WIDGET_GAP;
-        row_h = row_h.max(w_.h);
-    }
-    if !st.widgets.is_empty() {
-        y += row_h + 14.0;
+        let mut x = if row_w < CARD_W - 0.5 { (CARD_W - row_w) / 2.0 } else { 0.0 };
+        for wi in i..end {
+            let w_ = &st.widgets[wi];
+            let mut e = El::new(format!("w:{wi}"), Kind::Widget, rf(x, y, x + w_.w, y + w_.h), Act::Widget);
+            e.widget = wi as i32;
+            out.push(e);
+            x += w_.w + WIDGET_GAP;
+        }
+        y += row_h + if end < st.widgets.len() { WIDGET_GAP } else { 14.0 };
+        i = end;
     }
     let mut ed = El::new("b:edit".into(), Kind::Pill, rf(0.0, 0.0, 0.0, 0.0), Act::Edit);
     ed.text = tr("Editar Widgets…");
@@ -1188,7 +1455,7 @@ fn icon_for(dc: &ID2D1DeviceContext, g: &Group) -> Option<ID2D1Bitmap> {
     if own.is_empty() {
         own = apps::custom_icon(&g.app, &exe);
     }
-    let mut img = if own.is_empty() { None } else { ui::load_png(&own) };
+    let mut img = if own.is_empty() { None } else { apps::load_custom_icon(&own) };
     if img.is_none() {
         let png = apps::pack_icon_by_name(&g.app, &exe);
         if !png.is_empty() {
@@ -1240,8 +1507,24 @@ unsafe fn draw_x(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, a
     br.SetColor(&cl);
     let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
     let ss = ui::d2d().CreateStrokeStyle(&props, None).ok();
-    dc.DrawLine(pt(c.x - arm, c.y - arm), pt(c.x + arm, c.y + arm), br, stroke, ss.as_ref());
-    dc.DrawLine(pt(c.x - arm, c.y + arm), pt(c.x + arm, c.y - arm), br, stroke, ss.as_ref());
+    draw_strokes(dc, br, &[(pt(c.x - arm, c.y - arm), pt(c.x + arm, c.y + arm)), (pt(c.x - arm, c.y + arm), pt(c.x + arm, c.y - arm))], stroke, ss.as_ref());
+}
+/// vidro real no claro: um véu branco suave só no miolo do cartão (atrás do texto), sumindo antes da borda; a
+/// faixa da borda fica limpa para a refração e o texto preto não cai direto em cima do app escuro de trás
+unsafe fn realce(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, rad: f32) {
+    let st = n();
+    if !st.real || st.banner_host || st.foto.is_some() || ui::dark() || !liquid::on() {
+        return;
+    }
+    for i in 0..5 {
+        let inn = 5.0 + 2.5 * i as f32;
+        if r.right - r.left < 2.0 * inn + 4.0 || r.bottom - r.top < 2.0 * inn + 4.0 {
+            break;
+        }
+        br.SetColor(&col(1.0, 1.0, 1.0, 0.055));
+        let rr_ = (rad - inn).max(4.0);
+        dc.FillRoundedRectangle(&comum::rr(rf(r.left + inn, r.top + inn, r.right - inn, r.bottom - inn), rr_, rr_), br);
+    }
 }
 unsafe fn border(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, p: &Pal, r: RectF, rad: f32) {
     if liquid::on() {
@@ -1332,15 +1615,95 @@ unsafe fn draw_circle_button(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     }
 }
 // ---- widgets que vêm junto: Calendário e Relógio (até o widgets.cpp registrar os dele)
+fn calendar_today_upcoming() -> (Vec<(String, String)>, Vec<(String, String)>) {
+    static CACHE: Global<(u64, Vec<(String, String)>, Vec<(String, String)>)> = Global::new((0, Vec::new(), Vec::new()));
+    let now_ms = unsafe { GetTickCount64() };
+    let c = CACHE.get();
+    if c.0 != 0 && now_ms.saturating_sub(c.0) < 10_000 {
+        return (c.1.clone(), c.2.clone());
+    }
+    let now = unsafe { GetLocalTime() };
+    let day_key = |t: &SYSTEMTIME| (t.wYear as i32) * 10000 + (t.wMonth as i32) * 100 + t.wDay as i32;
+    let today_k = day_key(&now);
+    let mut today_ev = Vec::new();
+    let mut next_ev = Vec::new();
+    for v in read_tsv(&shell_data("calendario.txt")) {
+        // E id início fim diaInteiro título cor notas
+        if v.len() >= 6 && v[0] == "E" {
+            let s: i64 = v[2].parse().unwrap_or(0);
+            if s <= 0 {
+                continue;
+            }
+            let lt = local_tm(s * 60);
+            let k = day_key(&lt);
+            let title = v[5].clone();
+            if title.is_empty() {
+                continue;
+            }
+            let time_s = if v[4] == "1" {
+                tr("Dia Inteiro")
+            } else {
+                format!("{:02}:{:02}", lt.wHour, lt.wMinute)
+            };
+            if k == today_k {
+                today_ev.push((title, time_s));
+            } else if k > today_k {
+                next_ev.push((k, format!("{:02}/{:02}", lt.wDay, lt.wMonth), title, time_s));
+            }
+        }
+    }
+    next_ev.sort_by_key(|x| x.0);
+    let upcoming: Vec<(String, String)> = next_ev.into_iter().take(2).map(|(_, d, t, tm)| (t, format!("{d} · {tm}"))).collect();
+    *c = (now_ms.max(1), today_ev.clone(), upcoming.clone());
+    (today_ev, upcoming)
+}
 fn paint_calendar(dc: &ID2D1DeviceContext, w_: f32, h: f32, dark: bool) {
     unsafe {
         let Ok(br) = dc.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) else { return };
         let t = GetLocalTime();
         const DAYS: [&str; 7] = ["DOMINGO", "SEGUNDA", "TERÇA", "QUARTA", "QUINTA", "SEXTA", "SÁBADO"];
-        text(dc, &br, &tr(DAYS[t.wDayOfWeek as usize]), &tf(TF_PILL), rf(16.0, 14.0, w_ - 12.0, 30.0), col(1.0, 0.23, 0.19, 1.0), LEAD, false);
-        let big = fmt(46.0, DWRITE_FONT_WEIGHT_LIGHT, Some("SF Pro Display"), false);
-        text(dc, &br, &t.wDay.to_string(), &big, rf(14.0, 28.0, w_ - 12.0, 82.0), if dark { col(1.0, 1.0, 1.0, 0.95) } else { col(0.0, 0.0, 0.0, 0.88) }, LEAD, false);
-        text(dc, &br, &tr("Nenhum evento hoje"), &tf(TF_TIME), rf(16.0, h - 36.0, w_ - 12.0, h - 18.0), if dark { col(1.0, 1.0, 1.0, 0.55) } else { col(0.0, 0.0, 0.0, 0.5) }, LEAD, false);
+        let ink = if dark { col(1.0, 1.0, 1.0, 0.95) } else { col(0.0, 0.0, 0.0, 0.88) };
+        let sub = if dark { col(1.0, 1.0, 1.0, 0.55) } else { col(0.0, 0.0, 0.0, 0.50) };
+        let wide = w_ > WIDGET_S + 56.0;
+        let split = if wide { w_ * 0.48 } else { w_ };
+        text(dc, &br, &tr(DAYS[t.wDayOfWeek as usize]), &tf(TF_PILL), rf(16.0, 14.0, split - 10.0, 30.0), col(1.0, 0.23, 0.19, 1.0), LEAD, false);
+        let big = fmt(if wide { 56.0 } else { 46.0 }, DWRITE_FONT_WEIGHT_LIGHT, Some("SF Pro Display"), false);
+        text(dc, &br, &t.wDay.to_string(), &big, rf(14.0, 28.0, split - 10.0, if wide { 96.0 } else { 82.0 }), ink, LEAD, false);
+        let (today_ev, upcoming) = if wide { calendar_today_upcoming() } else { (Vec::new(), Vec::new()) };
+        if !wide {
+            text(dc, &br, &tr("Nenhum evento hoje"), &tf(TF_TIME), rf(16.0, h - 36.0, split - 10.0, h - 18.0), sub, LEAD, false);
+        } else {
+            const MONTHS: [&str; 12] = ["JANEIRO", "FEVEREIRO", "MARÇO", "ABRIL", "MAIO", "JUNHO", "JULHO", "AGOSTO", "SETEMBRO", "OUTUBRO", "NOVEMBRO", "DEZEMBRO"];
+            let month_lbl = format!("{} {}", tr(MONTHS[(t.wMonth as usize).saturating_sub(1).min(11)]), t.wYear);
+            let left_status = if !upcoming.is_empty() {
+                if let Some((title, _)) = today_ev.first() { title.clone() } else { tr("Nenhum evento hoje") }
+            } else {
+                month_lbl
+            };
+            text(dc, &br, &left_status, &tf(TF_TIME), rf(16.0, h - 36.0, split - 10.0, h - 18.0), sub, LEAD, false);
+            br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.14) } else { col(0.0, 0.0, 0.0, 0.10) });
+            dc.DrawLine(pt(split, 18.0), pt(split, h - 18.0), &br, 1.0, None);
+            let rx = split + 14.0;
+            let rr_ = w_ - 14.0;
+            let list = if !today_ev.is_empty() { (&today_ev, tr("Hoje").to_uppercase()) } else { (&upcoming, tr("Amanhã").to_uppercase()) };
+            if !list.0.is_empty() {
+                text(dc, &br, &list.1, &tf(TF_PILL), rf(rx, 14.0, rr_, 30.0), sub, LEAD, false);
+                let mut ey = 38.0;
+                for (title, when_s) in list.0.iter().take(2) {
+                    let pill = rf(rx, ey, rr_, ey + 42.0);
+                    br.SetColor(&if dark { col(0.18, 0.45, 0.72, 0.26) } else { col(0.08, 0.46, 0.85, 0.12) });
+                    dc.FillRoundedRectangle(&comum::rr(pill, 7.0, 7.0), &br);
+                    br.SetColor(&col(0.20, 0.62, 1.0, 0.95));
+                    dc.FillRoundedRectangle(&comum::rr(rf(rx, ey + 3.0, rx + 3.5, ey + 39.0), 1.8, 1.8), &br);
+                    text(dc, &br, title, &tf(TF_TITLE), rf(rx + 10.0, ey + 3.0, rr_ - 6.0, ey + 21.0), ink, LEAD, false);
+                    text(dc, &br, when_s, &tf(TF_TIME), rf(rx + 10.0, ey + 21.0, rr_ - 6.0, ey + 38.0), sub, LEAD, false);
+                    ey += 48.0;
+                }
+            } else {
+                text(dc, &br, &tr("Hoje").to_uppercase(), &tf(TF_PILL), rf(rx, 14.0, rr_, 30.0), sub, LEAD, false);
+                text(dc, &br, &tr("Nenhum evento hoje"), &tf(TF_TIME), rf(rx, 44.0, rr_, 66.0), sub, LEAD, false);
+            }
+        }
     }
 }
 unsafe fn hand(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, ang: f32, len: f32, width: f32, cl: Cor, tail: f32) {
@@ -1444,15 +1807,40 @@ const CENTRAL_W: [(&str, &str); 2] = [("calendario", "Calendário"), ("relogio",
 fn central_on(k: usize) -> bool {
     shell::setting(&format!("central_{}", CENTRAL_W[k].0), "1") != "0"
 }
+fn calendar_month() -> bool {
+    shell::setting("central_calendario_mes", "0") == "1"
+}
 fn default_widgets() {
     let st = n();
     st.widgets.clear();
     st.widget_kind.clear();
-    if central_on(0) {
+    let cal_on = central_on(0);
+    let clk_on = central_on(1);
+    if cal_on {
+        let month = calendar_month();
+        let wide = !clk_on && (month || !liquid::leopard());
         st.widgets.push(Widget {
-            w: WIDGET_S,
+            w: if wide { CARD_W } else { WIDGET_S },
             h: WIDGET_S,
-            paint: Box::new(|dc, w_, h, d| if liquid::leopard() { paint_calendar_leo(dc, w_, h, d) } else { paint_calendar(dc, w_, h, d) }),
+            paint: Box::new(move |dc, w_, h, d| {
+                if month {
+                    unsafe {
+                        if let Ok(br) = dc.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) {
+                            widgets::paint_calendar_content(dc, &br, w_, h, d);
+                            if w_ > WIDGET_S + 56.0 {
+                                let sub = if d { col(1.0, 1.0, 1.0, 0.55) } else { col(0.0, 0.0, 0.0, 0.50) };
+                                let (today_ev, _) = calendar_today_upcoming();
+                                let status = if let Some((title, _)) = today_ev.first() { title.clone() } else { tr("Nenhum evento hoje") };
+                                text(dc, &br, &status, &tf(TF_TIME), rf(18.0, h - 34.0, (w_ - 170.0) - 10.0, h - 16.0), sub, LEAD, false);
+                            }
+                        }
+                    }
+                } else if liquid::leopard() {
+                    paint_calendar_leo(dc, w_, h, d);
+                } else {
+                    paint_calendar(dc, w_, h, d);
+                }
+            }),
             click: Some(Rc::new(|| {
                 // o Calendário do WacOS, não o Outlook (PR #262)
                 let app = format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR);
@@ -1465,12 +1853,12 @@ fn default_widgets() {
         });
         st.widget_kind.push(0);
     }
-    if central_on(1) {
+    if clk_on {
         st.widgets.push(Widget {
             w: WIDGET_S,
             h: WIDGET_S,
             paint: Box::new(|dc, w_, h, d| if liquid::leopard() { paint_clock_leo(dc, w_, h, d) } else { paint_clock(dc, w_, h, d) }),
-            click: Some(Rc::new(|| shell::abrir(Some("open"), "ms-clock:", "", "", SW_SHOWNORMAL))),
+            click: Some(Rc::new(|| crate::widgets::abrir_relogio(""))),
         });
         st.widget_kind.push(1);
     }
@@ -1516,6 +1904,9 @@ fn paint() {
     }
     ui::gpu_end(&mut st.s);
     glass_end();
+    if st.foto.is_none() {
+        veil_opacity((1.0 - st.slide).clamp(0.0, 1.0));
+    }
 }
 unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
     let st = n();
@@ -1571,6 +1962,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
                     if no_glass {
                         fill_solid(r, card_r(), col(0.17, 0.17, 0.18, 0.96), col(0.95, 0.95, 0.96, 0.96));
                     }
+                    realce(dc, &br, r, card_r());
                 }
                 draw_card(dc, &br, &p, g, &nt, r, &e.key);
                 hit(r, e.act, e.group, e.note, -1, e.key.clone());
@@ -1588,7 +1980,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, _k: f32, vh: f32) {
                     }
                     border(dc, &br, &p, r, card_r());
                 }
-                hit(rf(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, format!("n:{top_id}"));
+                hit(rf(r.left, cut, r.right, r.bottom), e.act, e.group, 0, -1, format!("u:{top_id}:{}", e.layer));
             }
             Kind::Header => {
                 thread_local!(static BIG: IDWriteTextFormat = fmt(17.0, DWRITE_FONT_WEIGHT_BOLD, Some("SF Pro Display"), false));
@@ -1698,17 +2090,47 @@ unsafe fn continue_layer(dc: &ID2D1DeviceContext, clip: bool, fade: bool) {
     }
 }
 // ================= abrir e fechar
+fn windows_toasts_enabled() -> bool {
+    unsafe {
+        let mut val = 1u32;
+        let mut sz = 4u32;
+        let sub = w!("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications");
+        let name = w!("ToastEnabled");
+        let r = RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_DWORD, None, Some(&mut val as *mut _ as *mut c_void), Some(&mut sz));
+        if r.is_ok() {
+            val != 0
+        } else {
+            true
+        }
+    }
+}
+fn active_monitor() -> HMONITOR {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        }
+        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+    }
+}
 fn place() {
     let st = n();
     let k = sc();
     unsafe {
+        let mon = active_monitor();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let _ = GetMonitorInfoW(mon, &mut mi);
         let tp = mi.rcMonitor.top + menubar::top_inset();
         let (w_, h) = ((COL_W * k).round() as i32, 100.max(mi.rcWork.bottom - tp));
         let x = mi.rcMonitor.right - w_;
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, tp, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.back, st.wnd, x, tp, w_, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        veil_opacity((1.0 - st.slide).clamp(0.0, 1.0));
+        veil_show(mon, &mi, tp, w_, k, st.back);
     }
 }
 fn animate() {
@@ -1736,6 +2158,7 @@ fn hide() {
     }
     ui::frame_clock(st.wnd, WM_NC_FRAME, false);
     st.running = false;
+    veil_hide();
     for g in &st.host_panel.pool {
         let _ = g.outer.SetIsVisible(false);
     }
@@ -1913,24 +2336,24 @@ fn exe_do_item(parsing: &str) -> String {
     }
     String::new()
 }
-fn open_app(nt: &Note) {
+fn open_app(nt: &Note) -> bool {
     if nt.aumid == "WacOS.Atualizacao" {
         shell::open_settings("atualizacao");
-        return;
+        return true;
     }
     let id = format!("aumid:{}", nt.aumid);
     if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.eq_ignore_ascii_case(&id) || a.name.eq_ignore_ascii_case(&nt.app))) {
         apps::activate(a);
-        return;
+        return true;
     }
     if let Some(a) = apps::list().iter_mut().find(|a| a.name.eq_ignore_ascii_case(&nt.app)) {
         apps::launch(a, "");
-        return;
+        return true;
     }
     let alvo = app_do_aviso(nt);
     if alvo.is_empty() {
         log!("notificação: app de {} ({}) não achado na pasta Aplicativos; nada aberto", nt.app, nt.aumid);
-        return;
+        return false;
     }
     if alvo != nt.aumid {
         log!("notificação: {} -> app {alvo}", nt.aumid);
@@ -1938,13 +2361,14 @@ fn open_app(nt: &Note) {
         let id = format!("aumid:{alvo}");
         if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.eq_ignore_ascii_case(&id) || (!exe.is_empty() && a.exe.eq_ignore_ascii_case(&exe)))) {
             apps::activate(a); // o app já está aberto: traz as janelas
-            return;
+            return true;
         }
     }
     let t = format!("shell:AppsFolder\\{alvo}");
     if !apps::activate_packaged(&t, "") {
         shell::abrir(Some("open"), &t, "", "", SW_SHOWNORMAL);
     }
+    true
 }
 fn clear_group(gi: i32) {
     let st = n();
@@ -2005,6 +2429,13 @@ fn options(gi: i32, ni: i32, r: RectF) {
 fn widgets_menu(r: RectF, widget: i32) {
     let st = n();
     let mut items: Vec<MItem> = (0..CENTRAL_W.len()).map(|kk| MItem::new(tr(CENTRAL_W[kk].1), 10 + kk as i32).checked(central_on(kk))).collect();
+    if central_on(0) && !st.custom_widgets {
+        let month = calendar_month();
+        let calendar = tr(CENTRAL_W[0].1);
+        items.push(MItem::sep());
+        items.push(MItem::new(format!("{calendar} · {}", tr("Dia")), 20).checked(!month));
+        items.push(MItem::new(format!("{calendar} · {}", tr("Mês")), 21).checked(month));
+    }
     items.push(MItem::sep());
     if widget >= 0 && (widget as usize) < st.widget_kind.len() {
         items.push(MItem::new(tr("Remover Widget"), 1));
@@ -2023,6 +2454,8 @@ fn widgets_menu(r: RectF, widget: i32) {
         } else {
             shell::set_setting(&format!("central_{}", CENTRAL_W[kk].0), "1");
         }
+    } else if id == 20 || id == 21 {
+        shell::set_setting("central_calendario_mes", if id == 21 { "1" } else { "0" });
     } else if id == 2 {
         close("");
         let mut c = POINT::default();
@@ -2044,7 +2477,12 @@ fn widgets_menu(r: RectF, widget: i32) {
     animate();
 }
 fn hit_at(p: Ponto) -> Option<Hit> {
-    n().hits.iter().rev().find(|h| p.x >= h.r.left && p.x < h.r.right && p.y >= h.r.top && p.y < h.r.bottom).cloned()
+    let inside = |h: &&Hit| p.x >= h.r.left && p.x < h.r.right && p.y >= h.r.top && p.y < h.r.bottom;
+    let hits = &n().hits;
+    if let Some(h) = hits.iter().rev().find(|h| (h.key == "x" || h.key == "opt") && inside(h)) {
+        return Some(h.clone());
+    }
+    hits.iter().rev().find(inside).cloned()
 }
 fn click(p: Ponto) {
     let st = n();
@@ -2077,16 +2515,21 @@ fn click(p: Ponto) {
             if let Some(g) = st.groups.get(hit.group as usize) {
                 st.expanded.insert(g.aumid.clone());
                 st.expanded_at = unsafe { GetTickCount() };
+                st.expanded_group = g.aumid.clone();
                 log!("notificações: abriu a pilha de {} ({} notificações)", g.app, g.notes.len());
             }
         }
         Act::Card => {
-            // segundo clique de um clique duplo na pilha: só abre o grupo
-            if unsafe { GetTickCount() }.wrapping_sub(st.expanded_at) >= 500 {
-                if let Some(nt) = st.groups.get(hit.group as usize).and_then(|g| g.notes.get(hit.note as usize)).cloned() {
-                    remove_ids(&[nt.id]);
+            // segundo clique de um clique duplo na pilha: só abre o grupo recém-expandido
+            if let Some(g) = st.groups.get(hit.group as usize) {
+                if g.aumid == st.expanded_group && unsafe { GetTickCount() }.wrapping_sub(st.expanded_at) < 500 {
+                    return;
+                }
+                if let Some(nt) = g.notes.get(hit.note as usize).cloned() {
                     close("clique no cartão: abre o app");
-                    open_app(&nt);
+                    if open_app(&nt) {
+                        remove_ids(&[nt.id]);
+                    }
                     return;
                 }
             }
@@ -2184,6 +2627,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             }
             return LRESULT(0);
         }
+        WM_NC_VEIL_CLICK => {
+            close("clique no véu");
+            return LRESULT(0);
+        }
         WM_TIMER => {
             if w.0 == T_TICK && st.open {
                 paint();
@@ -2195,9 +2642,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 }
                 return LRESULT(0);
             }
+            if w.0 == T_WIN {
+                win_vigia(h);
+                return LRESULT(0);
+            }
             if w.0 == T_FOCO {
                 let _ = KillTimer(h, T_FOCO);
-                if !st.open || st.menu {
+                if !st.open || st.menu || WIN_EST.load(Ordering::Relaxed) != 0 {
                     return LRESULT(0);
                 }
                 let f = GetForegroundWindow();
@@ -2253,14 +2704,27 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
             animate();
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
-            if w.0 == VK_ESCAPE.0 as usize {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // pedido de 07/12/2026: com a Central em foco o gancho do teclado não vê as teclas e o Win (e o Win+Shift+S
+            // da Captura) ia para o Windows. O Win chega aqui: o gancho fica sabendo dele e a Central sai da frente na
+            // hora (sem o deslize), para as próximas teclas passarem pelo gancho como com ela fechada
+            if crate::principal::win_na_janela(w.0 as u16) {
+                win_solta_frente(h);
+                return LRESULT(0);
+            }
+            if m == WM_KEYDOWN && w.0 == VK_ESCAPE.0 as usize {
                 close("Esc");
+            }
+            if m == WM_SYSKEYDOWN {
+                return DefWindowProcW(h, m, w, l); // Alt+F4 e afins seguem como antes
             }
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            if w.0 & 0xFFFF == WA_INACTIVE as usize && !st.menu {
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && WIN_EST.load(Ordering::Relaxed) != 0 {
+                return LRESULT(0); // a frente foi dada de propósito pelo Win (win_solta_frente): o painel fica aberto
+            }
+            if w.0 & 0xFFFF == WA_INACTIVE as usize && !st.menu && st.open {
                 // a ativação foi para outra janela do próprio Shell (o vidro, o banner, a barra): não fecha
                 let to = HWND(l.0 as *mut c_void);
                 let mut pid = 0;
@@ -2268,7 +2732,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     GetWindowThreadProcessId(to, Some(&mut pid));
                 }
                 let cls = shell::class_name(to);
-                if !to.0.is_null() && pid == GetCurrentProcessId() && (to == st.back || GetAncestor(to, GA_ROOTOWNER) == st.wnd || cls.contains("Notifica") || cls.contains("Banner")) {
+                if !to.0.is_null() && pid == GetCurrentProcessId() && (to == st.back || to == VEIL.get().w || GetAncestor(to, GA_ROOTOWNER) == st.wnd || cls.contains("Notifica") || cls.contains("Banner")) {
                     let _ = SetForegroundWindow(st.wnd);
                     return LRESULT(0);
                 }
@@ -2344,7 +2808,7 @@ fn banner_place() {
     let k = ui::scale(st.bwnd);
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let _ = GetMonitorInfoW(active_monitor(), &mut mi);
         let tp = mi.rcMonitor.top + menubar::top_inset();
         let (w_, h) = ((COL_W * k).round() as i32, (banner_h() * k).round() as i32);
         let x = mi.rcMonitor.right - w_;
@@ -2578,8 +3042,17 @@ fn checar_avisos() {
     for (k, nt) in due {
         st.avisados.insert(k);
         log!("aviso: {} — {}", nt.app, nt.title);
+        {
+            let mut d = DADOS.lock().unwrap();
+            d.avisos.push(nt.clone());
+            d.data.push(nt.clone());
+            DATA_REV.fetch_add(1, Ordering::Relaxed);
+        }
+        wnd_post(WM_NC_DATA, 0);
         banner_show_note(nt);
-        shell::sound("notificacao");
+        if windows_toasts_enabled() && !crate::principal::nao_incomodar(Default::default()) {
+            shell::sound("notificacao");
+        }
     }
 }
 fn local_tm(secs: i64) -> SYSTEMTIME {
@@ -2588,13 +3061,17 @@ fn local_tm(secs: i64) -> SYSTEMTIME {
 }
 fn banner_show_note(nt: Note) {
     let st = n();
-    // jogo ou vídeo em tela cheia: sem banner (a notificação fica na Central)
-    if crate::principal::nao_incomodar(Default::default()) {
-        log!("notificação: banner calado (app em tela cheia)");
+    // Foco / Não Perturbe ou jogo/vídeo em tela cheia: sem banner (a notificação fica na Central)
+    if !windows_toasts_enabled() || crate::principal::nao_incomodar(Default::default()) {
+        log!("notificação: banner calado (foco ou tela cheia)");
         return;
     }
     // Ilha Dinâmica ligada: a notificação aparece nela, no lugar do banner do canto
-    if !st.open && !st.closing && ilha::notificacao(&nt.app, &nt.title, &nt.body) {
+    // um clique na ilha abre o app, como no banner do canto
+    let n2 = nt.clone();
+    if !st.open && !st.closing && ilha::notificacao(&nt.app, &nt.title, &nt.body, Some(Box::new(move || {
+        open_app(&n2);
+    }))) {
         log!("notificação na ilha: {}", nt.app);
         return;
     }
@@ -2735,7 +3212,7 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 }
                 let r = ban_rect(i);
                 let (dx, dy) = (p.x - (r.left + 4.0), p.y - (r.top + 4.0));
-                let x = i as i32 == st.bhover && dx * dx + dy * dy <= 144.0;
+                let x = dx * dx + dy * dy <= 144.0;
                 if x || (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) {
                     hv = i as i32;
                     on_x = x;
@@ -2753,11 +3230,13 @@ unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 let nt = st.bans[hv as usize].n.clone();
                 banner_out(hv as usize);
                 if nt.id >= AVISO_ID {
+                    remove_ids(&[nt.id]);
                     shell::abrir(Some("open"), &nt.aumid, "", "", SW_SHOWNORMAL);
                     return LRESULT(0);
                 }
-                remove_ids(&[nt.id]);
-                open_app(&nt);
+                if open_app(&nt) {
+                    remove_ids(&[nt.id]);
+                }
                 return LRESULT(0);
             }
             let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -2799,11 +3278,26 @@ fn is_toast(h: HWND) -> bool {
     }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    if !apps::exe_of_pid(pid).to_lowercase().contains("shellexperiencehost.exe") {
+    let exe = apps::exe_of_pid(pid).to_lowercase();
+    if !exe.contains("shellexperiencehost.exe") && !exe.contains("explorer.exe") {
         return false;
     }
     st.toast = h;
+    gancho_do_toast(pid);
     true
+}
+/// 10/12/2026 (WhatsApp por cima do Hogwarts Legacy): no modo jogo o gancho de posição geral fica desligado (jogo.rs), e a
+/// animação de entrada do Windows trazia o toast de volta para a tela depois de ele ser jogado para fora. Este gancho só
+/// escuta o processo que mostra o toast, então é barato e continua valendo no modo jogo.
+static TOAST_PID: AtomicU32 = AtomicU32::new(0);
+fn gancho_do_toast(pid: u32) {
+    if pid == 0 || TOAST_PID.swap(pid, Ordering::Relaxed) == pid {
+        return;
+    }
+    unsafe {
+        let _ = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_toast), pid, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    log!("notificações: gancho de posição no processo do toast do Windows (pid {pid})");
 }
 unsafe extern "system" fn on_toast(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != OBJID_WINDOW.0 || h.0.is_null() || !is_toast(h) || !(banners_on() || avisos_na_ilha()) {
@@ -2864,6 +3358,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         let _ = DwmSetWindowAttribute(st.back, DWMWINDOWATTRIBUTE(34), &none as *const _ as *const c_void, 4);
         apps::ours().push(st.wnd);
         apps::ours().push(st.back);
+        veil_create(hi);
         st.s.hwnd = st.wnd;
         formats();
         if !st.custom_widgets {
@@ -2933,6 +3428,7 @@ pub fn toggle() {
     paint();
     unsafe {
         let _ = ShowWindow(st.wnd, SW_SHOWNOACTIVATE);
+        WIN_ANTES.store(GetForegroundWindow().0 as isize, Ordering::Relaxed);
         let _ = SetForegroundWindow(st.wnd);
         let _ = SetFocus(st.wnd);
         SetTimer(st.wnd, T_TICK, 1000, None);
@@ -2996,6 +3492,10 @@ pub fn stop() {
     st.toast_moved = false;
 }
 /// as notificações da Central agora (para o badge do Dock)
+static DATA_REV: AtomicU64 = AtomicU64::new(1);
+pub fn revision() -> u64 {
+    DATA_REV.load(Ordering::Relaxed)
+}
 pub fn recentes() -> Vec<Brief> {
     DADOS.lock().unwrap().data.iter().map(|x| Brief { aumid: x.aumid.clone(), app: x.app.clone(), time: x.time }).collect()
 }
@@ -3027,6 +3527,7 @@ pub fn foto(tela_w: f32, tela_h: f32, banner: bool) {
     {
         let mut d = DADOS.lock().unwrap();
         d.data = exemplos();
+        DATA_REV.fetch_add(1, Ordering::Relaxed);
         d.access = 1;
     }
     let y0 = menubar::bar_pt();

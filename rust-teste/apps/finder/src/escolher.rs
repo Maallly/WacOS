@@ -34,12 +34,17 @@ pub fn picker_shows(dir: bool, name: &str) -> bool {
     if spec.is_empty() || spec == "*.*" || spec == "*" {
         return true;
     }
-    // "*.txt;*.md": cada padrão (o PathMatchSpecEx devolve S_FALSE, que o windows-rs trata como sucesso)
+    // "*.txt;*.md" ou "*.png *.jpg": cada padrão (o PathMatchSpecEx devolve S_FALSE, que o windows-rs trata como sucesso)
     let n = wz(name);
-    spec.split(';').map(str::trim).filter(|x| !x.is_empty()).any(|p| {
+    padroes_do_tipo(&spec).iter().any(|p| {
         let pw = wz(p);
         unsafe { PathMatchSpecW(pc(&n), pc(&pw)).as_bool() }
     })
+}
+/// issue #212: os padrões de um tipo ("*.png;*.jpg", "*.bmp *.tga *.png" ou "*.png, *.jpg"). O COMDLG_FILTERSPEC
+/// separa com ';', mas muitos programas mandam com espaço (e alguns com vírgula); só o ';' deixava a lista vazia
+pub fn padroes_do_tipo(spec: &str) -> Vec<String> {
+    spec.split([';', ',', ' ', '\t']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
 }
 fn ok_rect() -> RectF {
     let (w_, h) = client_dip();
@@ -130,17 +135,14 @@ pub unsafe fn draw_picker(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidC
             }
             b.SetColor(&pal.text);
             text(rt, &t, &tfl, rf(tr_.left + 14.0, tr_.top, tr_.right - 28.0, tr_.bottom), &bb);
-            line(rt, &bb, cx - 3.0, cy - 2.0, cx, cy - 5.0, 1.3); // ⌃
-            line(rt, &bb, cx, cy - 5.0, cx + 3.0, cy - 2.0, 1.3);
-            line(rt, &bb, cx - 3.0, cy + 2.0, cx, cy + 5.0, 1.3); // ⌄
-            line(rt, &bb, cx, cy + 5.0, cx + 3.0, cy + 2.0, 1.3);
+            polyline(rt, &bb, &[pt(cx - 3.0, cy - 2.0), pt(cx, cy - 5.0), pt(cx + 3.0, cy - 2.0)], 1.3, false); // ⌃
+            polyline(rt, &bb, &[pt(cx - 3.0, cy + 2.0), pt(cx, cy + 5.0), pt(cx + 3.0, cy + 2.0)], 1.3, false); // ⌄
         } else {
             fill_rr(rt, b, tr_, 6.0, if s().dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
             b.SetColor(&pal.text);
             text(rt, &t, &tfl, rf(tr_.left + 10.0, tr_.top, tr_.right - 22.0, tr_.bottom), &bb);
             cx = tr_.right - 12.0;
-            line(rt, &bb, cx - 3.5, cy - 1.5, cx, cy + 2.0, 1.3);
-            line(rt, &bb, cx, cy + 2.0, cx + 3.5, cy - 1.5, 1.3);
+            polyline(rt, &bb, &[pt(cx - 3.5, cy - 1.5), pt(cx, cy + 2.0), pt(cx + 3.5, cy - 1.5)], 1.3, false);
         }
     }
     button(rt, b, pal, cancel_rect(), &tr("Cancelar"), false);
@@ -191,7 +193,8 @@ pub fn picker_recall(start: &mut String) {
         s().view = crate::opcoes::view_from(s().pick_view);
     }
     let exe = owner_exe();
-    if exe.is_empty() {
+    // Discord (Ren!, 06/12): a pasta pedida pelo programa (a do projeto no FL Studio) ganha da lembrada
+    if exe.is_empty() || s().pick.fixed {
         return;
     }
     for (k, v) in memory() {
@@ -332,7 +335,7 @@ pub fn picker_accept(clicked: i32) {
             Vec::new()
         } else {
             let i = (s().pick.type_.max(0) as usize).min(s().pick.types.len() - 1);
-            s().pick.types[i].1.split(';').map(|p| p.trim().to_string()).collect()
+            padroes_do_tipo(&s().pick.types[i].1)
         };
         let tipo_ext = padroes.iter().find(|p| p.len() > 2 && p.starts_with("*.") && !p[2..].contains(['*', '?'])).map(|p| p[2..].to_string()).unwrap_or_default();
         let padrao = s().pick.ext.clone();
@@ -361,7 +364,14 @@ pub fn picker_accept(clicked: i32) {
             navigate(&e.path, true, "", false);
             return;
         }
-        out.push(e.path);
+        // issue #173: duplo clique (ou Ctrl+O / Ctrl+↓, que abrem a seleção um por um e o 1º já fechava a janela) num
+        // dos arquivos selecionados devolve todos eles, como no Windows; antes só voltava o clicado
+        if s().pick.multi && e.sel {
+            out = s().items.iter().filter(|x| x.sel && !x.dir).map(|x| x.path.clone()).collect();
+        }
+        if out.is_empty() {
+            out.push(e.path);
+        }
     } else {
         let m2 = s().pick.mode == 2;
         out = s().items.iter().filter(|e| e.sel && (if m2 { e.dir } else { !e.dir })).map(|e| e.path.clone()).collect();
@@ -428,4 +438,17 @@ pub fn picker_selection_changed() {
     }
     let n = s().items[f as usize].name.clone();
     s().pick_name.set_text(&n, false);
+}
+
+#[cfg(test)]
+mod testes {
+    use super::padroes_do_tipo;
+    #[test]
+    fn padroes_separados_por_ponto_e_virgula_espaco_e_virgula() {
+        assert_eq!(padroes_do_tipo("*.png;*.jpg"), ["*.png", "*.jpg"]);
+        assert_eq!(padroes_do_tipo("*.bmp *.tga  *.png"), ["*.bmp", "*.tga", "*.png"]);
+        assert_eq!(padroes_do_tipo(" *.png , *.jpg ;*.gif"), ["*.png", "*.jpg", "*.gif"]);
+        assert_eq!(padroes_do_tipo("*.*"), ["*.*"]);
+        assert!(padroes_do_tipo(" ; ").is_empty());
+    }
 }

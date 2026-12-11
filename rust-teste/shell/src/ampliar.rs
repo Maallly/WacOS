@@ -32,6 +32,13 @@ const T_FADE: usize = 4;
 const MOVE_S: f32 = 0.30;
 /// maximizar/restaurar (flags 4): mais rápido, como no Mac
 const ZOOM_S: f32 = 0.24;
+/// as durações vezes a velocidade das animações (Ajustes > Mesa e Dock > Velocidade das animações)
+fn move_s() -> f32 {
+    MOVE_S * anim::velocidade()
+}
+fn zoom_s() -> f32 {
+    ZOOM_S * anim::velocidade()
+}
 
 #[derive(Default)]
 struct Layer {
@@ -421,6 +428,15 @@ unsafe fn draw_chrome(dc: &ID2D1DeviceContext, h: HWND, w: u32, px: &[u8], flags
         rt.DrawText(&tw, &tf, &rf(m, 0.0, w as f32 - m, cap), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
+/// a janela maximizada também tem canto (cantos do Mac pelo DWM com "Arredondar também as janelas maximizadas"):
+/// a foto da animação usa o mesmo canto, senão ela aparece reta e a janela de verdade troca para redonda no fim
+pub(crate) fn canto_na_maximizada() -> bool {
+    shell::setting("cantos_dwm", "0") == "1" && shell::setting("cantos_maximizada", "1") != "0" && comum::cantos_dwm::instalado()
+}
+/// o raio que o DWM dá às janelas (o mesmo de comum::cantos_dwm::raio_do_tema), em pixels
+pub(crate) fn raio_janela(h: HWND) -> f32 {
+    (if liquid::on() { 16.0 } else { 12.0 }) * dpi_of(h) / 96.0
+}
 /// Foto da janela no retângulo `vis` (tela), com os botões e o título, numa camada nova (ainda sem movimento).
 /// bar: cor da barra a usar (a segunda foto, da janela escondida, vem com a barra preta); a == 0: lê da foto
 fn make_layer(l: &mut Layer, h: HWND, vis: RECT, flags: i32, w: &mut u32, hh: &mut u32, bar: &mut Cor, keep: Option<&mut Vec<u8>>) -> bool {
@@ -428,7 +444,7 @@ fn make_layer(l: &mut Layer, h: HWND, vis: RECT, flags: i32, w: &mut u32, hh: &m
     let wr = win_rect(h);
     let src = RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top };
     let dpi = dpi_of(h);
-    let zoomed = unsafe { IsZoomed(h).as_bool() };
+    let zoomed = unsafe { IsZoomed(h).as_bool() } && !canto_na_maximizada();
     let Some((mut px, fw, fh)) = fotojanela::window(h, src, if zoomed { 0.0 } else { 12.0 * dpi / 96.0 }) else { return false };
     if fw == 0 || fh == 0 {
         return false;
@@ -511,12 +527,12 @@ fn make_layer(l: &mut Layer, h: HWND, vis: RECT, flags: i32, w: &mut u32, hh: &m
 /// Movimento da camada do instante t0 (s desde o começo) até o fim, e a opacidade: entra em `fade_in` s (0 = opaca)
 fn animate(l: &Layer, an: &Anim, t0: f32, w: u32, hh: u32, fade_in: f32) {
     let (vx, vy) = virt();
-    let rest = (MOVE_S - t0).max(0.02);
+    let rest = (move_s() - t0).max(0.02);
     const K: usize = 28;
     let (mut ox, mut oy, mut sx, mut sy) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     for k in 0..K {
         let t = t0 + rest * k as f32 / (K - 1) as f32;
-        let r = at(an, ease_in_out((t / MOVE_S).min(1.0)));
+        let r = at(an, ease_in_out((t / move_s()).min(1.0)));
         ox[k] = r.left as f32 - vx;
         oy[k] = r.top as f32 - vy;
         sx[k] = (r.right - r.left) as f32 / w as f32;
@@ -633,7 +649,8 @@ fn animate_clip(which_b: bool, an: &mut Anim, dur: f32) -> bool {
     }
     let wk = mi.rcWork;
     let full = |r: &RECT| r.left <= wk.left && r.top <= wk.top && r.right >= wk.right && r.bottom >= wk.bottom;
-    let (r0, r1) = (if full(&from) { 0.0 } else { rad }, if full(&to) { 0.0 } else { rad });
+    let canto = canto_na_maximizada();
+    let (r0, r1) = (if full(&from) && !canto { 0.0 } else { rad }, if full(&to) && !canto { 0.0 } else { rad });
     const K: usize = 30;
     let (mut ox, mut oy, mut cw, mut ch, mut rr_) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
     let tmp = Anim { from, to, ..Default::default() };
@@ -709,7 +726,7 @@ pub fn start(h: HWND, from: RECT, to: RECT, flags: i32, bar: u32) -> bool {
     an.a = layer;
     an.bar = bar_c;
     an.px = keep;
-    an.rad = 13.0 * dpi_of(h) / 96.0;
+    an.rad = if canto_na_maximizada() { raio_janela(h) } else { 13.0 * dpi_of(h) / 96.0 };
     // parada no lugar de agora até a foto nova chegar (a janela muda de tamanho escondida)
     let (vx, vy) = virt();
     unsafe {
@@ -784,10 +801,32 @@ pub fn fechar(h: HWND, bar: isize) -> bool {
     if !make_layer(&mut layer, h, vis, an.flags, &mut w, &mut hh, &mut bar_c, None) {
         return false;
     }
+    // o mesmo canto das molduras das janelas (corner_radius da DLL): 16 pt no Tahoe e no Golden Gate, 12 pt no Sequoia;
+    // maximizada não tem canto. Se o recorte não der certo, a animação segue sem ele
+    let radius = if unsafe { IsZoomed(h).as_bool() } && !canto_na_maximizada() { 0.0 } else { raio_janela(h) };
+    if radius > 0.0 {
+        unsafe {
+            if let (Some(clip), Some(visual)) = (ui::comp().and_then(|dev| dev.CreateRectangleClip().ok()), layer.v.as_ref()) {
+                if clip.SetRight2(w as f32).is_ok() && clip.SetBottom2(hh as f32).is_ok() {
+                    let _ = clip.SetTopLeftRadiusX2(radius);
+                    let _ = clip.SetTopLeftRadiusY2(radius);
+                    let _ = clip.SetTopRightRadiusX2(radius);
+                    let _ = clip.SetTopRightRadiusY2(radius);
+                    let _ = clip.SetBottomLeftRadiusX2(radius);
+                    let _ = clip.SetBottomLeftRadiusY2(radius);
+                    let _ = clip.SetBottomRightRadiusX2(radius);
+                    let _ = clip.SetBottomRightRadiusY2(radius);
+                    if visual.SetClip(&clip).is_ok() {
+                        layer.clip = Some(clip);
+                    }
+                }
+            }
+        }
+    }
     an.a = layer;
     // Tahoe (guia, seção 44): some com fade e encolhe para 98 % numa cubic-bezier(0.25, 1, 0.5, 1) de 0,21 s
     let th = liquid::on();
-    let d = if th { 0.21 } else { 0.18 };
+    let d = (if th { 0.21 } else { 0.18 }) * anim::velocidade();
     const K: usize = 16;
     let (vx, vy) = virt();
     let (mut ox, mut oy, mut sx, mut sy, mut op) = (vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K], vec![0f32; K]);
@@ -852,9 +891,11 @@ pub fn second_photo(h: HWND) {
             unsafe {
                 if IsZoomed(h).as_bool() {
                     // maximizada: só a área de trabalho aparece
-                    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                        let wk = mi.rcWork;
+                    // a área do WacOS (barra de menus e Dock), a mesma dos limites: com a do Windows a foto acabava num tamanho
+                    // e logo depois limites::maximizada levava a janela para a área do WacOS, o tranco no fim do ampliar
+                    // (tuneactive, deli mi ne)
+                    let wk = crate::principal::work_area_for(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+                    if wk.right > wk.left && wk.bottom > wk.top {
                         r = RECT { left: r.left.max(wk.left), top: r.top.max(wk.top), right: r.right.min(wk.right), bottom: r.bottom.min(wk.bottom) };
                     }
                 }
@@ -868,9 +909,9 @@ pub fn second_photo(h: HWND) {
         // Maximizar de verdade: anima só a foto de antes; a foto só some quando a janela de verdade já está desenhada
         let an = &mut s().anims[i];
         log!("ampliar: animando a foto de antes até {}x{}", an.to.right - an.to.left, an.to.bottom - an.to.top);
-        let mut dur = ZOOM_S;
+        let mut dur = zoom_s();
         if !(grow(an) && animate_clip(false, an, dur)) {
-            dur = MOVE_S;
+            dur = move_s();
             let (wa, ha) = (an.wa, an.ha);
             animate(&an.a, an, 0.0, wa, ha, 0.0);
         }
@@ -899,7 +940,7 @@ pub fn second_photo(h: HWND) {
         if make_layer(&mut lb, h, to, flags, &mut w, &mut hh, &mut bc, None) {
             let an = &mut s().anims[i];
             an.b = lb;
-            if animate_clip(true, an, ZOOM_S) {
+            if animate_clip(true, an, zoom_s()) {
                 unsafe {
                     if let (Some(root), Some(vb), Some(va)) = (&s().root, &an.b.v, &an.a.v) {
                         let _ = root.AddVisual(vb, true, va);
@@ -912,17 +953,17 @@ pub fn second_photo(h: HWND) {
             }
         }
     } else {
-        clipped = animate_clip(false, &mut s().anims[i], ZOOM_S);
+        clipped = animate_clip(false, &mut s().anims[i], zoom_s());
     }
     if clipped {
         let an = &mut s().anims[i];
         log!("ampliar: recorte {}x{}", an.to.right - an.to.left, an.to.bottom - an.to.top);
         commit();
-        an.show_at = tick() + (ZOOM_S * 1000.0) as u32;
+        an.show_at = tick() + (zoom_s() * 1000.0) as u32;
         an.end = an.show_at + 1500;
         s().show_for = h;
         unsafe {
-            SetTimer(s().wnd, T_SHOW, (ZOOM_S * 1000.0) as u32, None);
+            SetTimer(s().wnd, T_SHOW, (zoom_s() * 1000.0) as u32, None);
         }
         return;
     }
@@ -936,7 +977,7 @@ pub fn second_photo(h: HWND) {
         // as duas fotos andam juntas e a nova aparece por cima (no Mac é assim)
         let (wa, ha) = (an.wa, an.ha);
         animate(&an.a, an, 0.0, wa, ha, 0.0);
-        animate(&an.b, an, 0.0, w, hh, MOVE_S * 0.55);
+        animate(&an.b, an, 0.0, w, hh, move_s() * 0.55);
         unsafe {
             if let (Some(root), Some(vb), Some(va)) = (&s().root, &an.b.v, &an.a.v) {
                 let _ = root.AddVisual(vb, true, va); // por cima da foto antiga
@@ -949,7 +990,7 @@ pub fn second_photo(h: HWND) {
     }
     commit();
     let an = &mut s().anims[i];
-    an.show_at = tick() + (MOVE_S * 1000.0) as u32;
+    an.show_at = tick() + (move_s() * 1000.0) as u32;
     an.end = an.show_at + 1500; // segurança: o fade marca o fim de verdade
     unsafe {
         if an.b.v.is_some() {
@@ -958,6 +999,6 @@ pub fn second_photo(h: HWND) {
             SetTimer(s().wnd, T_RETAKE, 20, None);
         }
         s().show_for = h;
-        SetTimer(s().wnd, T_SHOW, (MOVE_S * 1000.0) as u32 + 10, None);
+        SetTimer(s().wnd, T_SHOW, (move_s() * 1000.0) as u32 + 10, None);
     }
 }

@@ -90,6 +90,60 @@ fn invisivel(h: HWND, on_: bool) {
         }
     }
 }
+/// uma janela deixada invisível que ninguém tratou (o aviso de "apareceu" não veio, ou o Shell reiniciou no meio) ficava
+/// aberta e transparente: o Dock a contava como do Finder e o clique ativava e minimizava "nada"
+unsafe fn resgatar(h: HWND) {
+    if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !GetPropW(h, w!("ShellPastaInvisivel")).is_invalid() && GetPropW(h, w!("ShellPastaVista")).is_invalid() {
+        let _ = SetPropW(h, w!("ShellPastaVista"), HANDLE(1 as *mut _));
+        invisivel(h, false);
+        log!("pastas: janela do Explorador esquecida invisível: devolvida à tela");
+    }
+}
+/// janelas a conferir 5 s depois de ficarem invisíveis; uma thread só para todas (antes era uma por janela)
+static PENDENTES: std::sync::Mutex<Vec<(isize, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+static CONFERINDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn conferir_depois(h: HWND) {
+    let quando = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    if let Ok(mut v) = PENDENTES.lock() {
+        v.push((h.0 as isize, quando));
+    }
+    if CONFERINDO.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let agora = std::time::Instant::now();
+        let prontas: Vec<isize> = {
+            let Ok(mut v) = PENDENTES.lock() else {
+                CONFERINDO.store(false, Ordering::Release);
+                return;
+            };
+            let prontas: Vec<isize> = v.iter().filter(|x| x.1 <= agora).map(|x| x.0).collect();
+            v.retain(|x| x.1 > agora);
+            if v.is_empty() {
+                // a vaga é liberada com a lista travada: quem entrar depois começa outra thread
+                CONFERINDO.store(false, Ordering::Release);
+                drop(v);
+                for hv in &prontas {
+                    unsafe { resgatar(HWND(*hv as *mut _)) };
+                }
+                return;
+            }
+            prontas
+        };
+        for hv in prontas {
+            unsafe { resgatar(HWND(hv as *mut _)) };
+        }
+    });
+}
+/// as que sobraram de um Shell anterior
+unsafe fn resgatar_antigas() {
+    let mut o = FindWindowW(w!("CabinetWClass"), None).unwrap_or_default();
+    while !o.0.is_null() {
+        resgatar(o);
+        o = FindWindowExW(None, o, w!("CabinetWClass"), None).unwrap_or_default();
+    }
+}
 /// janelas do Finder visíveis agora (para saber quando a nova apareceu)
 fn finders() -> Vec<isize> {
     let mut v = Vec::new();
@@ -161,6 +215,9 @@ fn handle(hv: isize) {
     });
 }
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if ev == EVENT_OBJECT_SHOW && obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && !h.0.is_null() {
+        loja_show(h);
+    }
     if ev == EVENT_OBJECT_DESTROY || obj != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || h.0.is_null() || !on() {
         return;
     }
@@ -174,6 +231,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, 
     if GetPropW(h, w!("ShellPastaInvisivel")).is_invalid() {
         let _ = SetPropW(h, w!("ShellPastaInvisivel"), HANDLE(1 as *mut _));
         invisivel(h, true);
+        conferir_depois(h);
     }
     if ev != EVENT_OBJECT_SHOW {
         return;
@@ -185,6 +243,7 @@ pub fn start() {
     if shell::foto() || HOOK.load(Ordering::Relaxed) != 0 {
         return;
     }
+    unsafe { resgatar_antigas() };
     // CREATE (0x8000) até SHOW (0x8002): pega a janela já ao nascer
     let h = unsafe { SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
     HOOK.store(h.0 as isize, Ordering::Relaxed);
@@ -196,4 +255,59 @@ pub fn stop() {
             let _ = UnhookWinEvent(HWINEVENTHOOK(h as *mut _));
         }
     }
+}
+
+// ---- Microsoft Store -> App Store (ajuste appstore_padrao, desligado por padrão)
+// A Store é empacotada e o protocolo ms-windows-store: fica preso ao pacote dela (uma chave no HKCU não muda o
+// dono): como com o Explorador, a janela dela é trocada pela nossa quando aparece. O link (produto) não chega até
+// aqui: a App Store abre no Descobrir. Quando a própria App Store manda abrir a Store (app pago, conta), ela marca a
+// janela dela (WacOSLojaPassar = GetTickCount) e a Store fica.
+fn loja_on() -> bool {
+    shell::setting("appstore_padrao", "0") == "1"
+}
+unsafe fn loja_show(h: HWND) {
+    if !loja_on() || GetAncestor(h, GA_ROOT) != h || !GetPropW(h, w!("ShellLojaVista")).is_invalid() {
+        return;
+    }
+    let mut t = [0u16; 64];
+    let n = GetWindowTextW(h, &mut t) as usize;
+    if String::from_utf16_lossy(&t[..n]) != "Microsoft Store" {
+        return;
+    }
+    let cls = shell::class_name(h);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let exe = crate::apps::exe_of_pid(pid).to_lowercase();
+    if cls != "ApplicationFrameWindow" && !exe.ends_with("winstore.app.exe") {
+        return;
+    }
+    let _ = SetPropW(h, w!("ShellLojaVista"), HANDLE(1 as *mut _));
+    let nosso = format!("{}\\{}", shell::dir(), nomes::EXE_APPSTORE);
+    if !std::path::Path::new(&nosso).exists() {
+        return;
+    }
+    // a App Store pediu a Store agora há pouco: deixa
+    if let Ok(a) = FindWindowW(w!("AppStoreJanela"), None) {
+        let marca = GetPropW(a, w!("WacOSLojaPassar")).0 as usize as u32;
+        if marca != 0 && windows_tick().wrapping_sub(marca) < 20_000 {
+            log!("loja: Microsoft Store aberta pela App Store (app pago ou conta): fica");
+            return;
+        }
+    }
+    invisivel(h, true);
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    shell::abrir(Some("open"), &nosso, "", "", SW_SHOWNORMAL);
+    let hv = h.0 as isize;
+    std::thread::spawn(move || {
+        // fecha a Store depois que a App Store aparecer (ela pega a frente)
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let h = HWND(hv as *mut _);
+        if IsWindow(h).as_bool() {
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    });
+    log!("loja: Microsoft Store trocada pela App Store");
+}
+fn windows_tick() -> u32 {
+    unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() }
 }

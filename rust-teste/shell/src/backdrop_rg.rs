@@ -51,6 +51,53 @@ pub mod rg {
     fn papel_gap() -> f64 {
         if papel_vivo() { *PAPEL_GAP.get() } else { 33.0 }
     }
+    // Ritmo sob carga: um vídeo ou app ocupado atrás da barra pedia ~40-70 montagens/s e a montagem custava 10-18 ms,
+    // quase metade da thread da interface. Quando a carga estimada (quadros pedidos/s x custo médio da montagem) passa de
+    // 100 ms/s por 2 s seguidos, as montagens por quadro de janela ficam em até 10/s; abaixo de 60 ms/s por 3 s, volta
+    // ao ritmo cheio. Só vale para o conteúdo das janelas: mover/abrir/fechar janela e as próprias peças não mudam.
+    static LIMITADO: AtomicBool = AtomicBool::new(false);
+    static PEDIDOS: AtomicI32 = AtomicI32::new(0); // quadros de janela pedidos neste segundo (sem o papel de parede)
+    static SEG_MS: Global<f64> = Global::new(0.0);
+    static SEG_N: Global<i32> = Global::new(0);
+    static MEDIA_MS: Global<f64> = Global::new(3.0);
+    static SEG_ACIMA: Global<i32> = Global::new(0);
+    static SEG_ABAIXO: Global<i32> = Global::new(0);
+    const LIM_GAP: f64 = 100.0;
+    /// a cada 1 s (thread da interface): liga ou desliga o ritmo sob carga
+    fn avalia_ritmo() {
+        let n = std::mem::replace(SEG_N.get(), 0);
+        let ms = std::mem::replace(SEG_MS.get(), 0.0);
+        if n > 0 {
+            *MEDIA_MS.get() = ms / n as f64;
+        }
+        let pedidos = PEDIDOS.swap(0, Ordering::SeqCst);
+        let carga = pedidos as f64 * *MEDIA_MS.get();
+        if !LIMITADO.load(Ordering::Relaxed) {
+            *SEG_ABAIXO.get() = 0;
+            if carga > 100.0 {
+                *SEG_ACIMA.get() += 1;
+            } else {
+                *SEG_ACIMA.get() = 0;
+            }
+            if *SEG_ACIMA.get() >= 2 {
+                *SEG_ACIMA.get() = 0;
+                LIMITADO.store(true, Ordering::Relaxed);
+                log!("vidro real: ritmo sob carga ({pedidos} quadros/s x {:.1} ms = ~{carga:.0} ms/s): até 10 montagens/s por quadro de janela", *MEDIA_MS.get());
+            }
+        } else {
+            *SEG_ACIMA.get() = 0;
+            if carga < 60.0 {
+                *SEG_ABAIXO.get() += 1;
+            } else {
+                *SEG_ABAIXO.get() = 0;
+            }
+            if *SEG_ABAIXO.get() >= 3 {
+                *SEG_ABAIXO.get() = 0;
+                LIMITADO.store(false, Ordering::Relaxed);
+                log!("vidro real: ritmo cheio de novo (~{carga:.0} ms/s)");
+            }
+        }
+    }
     static ST_FRAMES: AtomicI32 = AtomicI32::new(0);
     static ST_SKIPPED: AtomicI32 = AtomicI32::new(0);
     static ST_FORA: AtomicI32 = AtomicI32::new(0);
@@ -96,6 +143,15 @@ pub mod rg {
         ritmo: AtomicI32,
         /// último quadro que mudou atrás de alguma peça
         toque_at: AtomicU64,
+        /// GitHub #9/#140 (o Shell travava e era reiniciado ao trocar de área de trabalho): o FrameArrived roda dentro do
+        /// ProcessFrame da captura, que segura a trava do dispositivo D3D, e lá o Recreate (janela mudou de tamanho) pede
+        /// a trava da sessão; o Close da sessão, na thread de fechar, segura a da sessão e pede a do dispositivo. Os dois
+        /// juntos travavam para sempre, e a thread da interface (o mesmo dispositivo, no BeginDraw do D2D) parava junto
+        /// (minidump travou-235948: Recreate x GraphicsCaptureSession::Close). Trocar de área esconde várias janelas
+        /// de uma vez (as capturas delas fecham) enquanto as outras ainda mandam quadros. Esta trava separa os dois: o
+        /// fechar espera o quadro em andamento terminar, e quadro que chega durante o fechar é ignorado (try_lock: o
+        /// FrameArrived nunca espera)
+        uso: Arc<Mutex<()>>,
     }
     impl WinCap {
         fn hwnd(&self) -> HWND {
@@ -111,7 +167,9 @@ pub mod rg {
             if s.is_none() && p.is_none() && f.is_none() {
                 return;
             }
+            let uso = self.uso.clone();
             std::thread::spawn(move || {
+                let _uso = uso.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = s {
                     let _ = s.Close();
                 }
@@ -189,8 +247,16 @@ pub mod rg {
     pub fn sem_captura() -> bool {
         rg().sem_captura
     }
+    /// o papel de parede terminou de carregar: monta o fundo de novo. No arranque do PC a montagem podia sair
+    /// sem papel (fundo preto) e, com a mesa parada, nenhum quadro ou evento pedia outra montagem
+    pub fn papel_novo() {
+        ALL_DIRTY.store(true, Ordering::SeqCst);
+        CAP_DIRTY.store(true, Ordering::SeqCst);
+        post_frame(0);
+    }
     /// backdrop::restart (issue #140): as recusas guardadas saem junto, senão o vidro desistia de novo em 3 s
     pub fn reiniciar() {
+        gpu::reiniciar();
         let r = rg();
         log!("vidro real: reiniciado pelo usuário (estava {}{})", if r.active { "ligado" } else { "desligado" }, if r.sem_captura { ", desistido" } else { "" });
         r.sem_captura = false;
@@ -297,8 +363,8 @@ pub mod rg {
             if pid != p.0 as u32 || tid != comum::windows::Win32::System::Threading::GetCurrentThreadId() {
                 return TRUE;
             }
-            if class_of(h) == "SequoiaMesa" {
-                return TRUE;
+            if class_of(h) == "SequoiaMesa" || class_of(h) == "WacOSCantosTela" {
+                return TRUE; // os cantos da tela ficam mesmo fora das capturas
             }
             let mut cur = 0u32;
             if GetWindowDisplayAffinity(h, &mut cur).is_ok() && cur != 0 && SetWindowDisplayAffinity(h, WINDOW_DISPLAY_AFFINITY(0)).is_err() {
@@ -324,6 +390,9 @@ pub mod rg {
             CAP_DIRTY.store(true, Ordering::SeqCst);
             return LRESULT(1);
         }
+        if m == WM_DISPLAYCHANGE {
+            conferir_tela();
+        }
         if m == WM_RG_FRAME {
             // quadro novo, ou janela apareceu/sumiu/mudou de ordem: monta o fundo já (até 60 por segundo)
             POSTED.store(false, Ordering::SeqCst);
@@ -335,6 +404,9 @@ pub mod rg {
             static LAST: Global<f64> = Global::new(0.0);
             // só o papel de parede animado mudando: 30 por segundo
             let so_papel = w.0 == 1 && !CAP_DIRTY.load(Ordering::SeqCst) && !ST_NON_DESK.load(Ordering::SeqCst);
+            if w.0 == 1 && !so_papel {
+                PEDIDOS.fetch_add(1, Ordering::Relaxed);
+            }
             // issue #490: na bateria, até 30 montagens por segundo
             let gap = if so_papel { papel_gap() } else if crate::leve::economia() { 32.0 } else { 15.5 };
             if crate::anim::now() - *LAST.get() >= gap {
@@ -353,9 +425,13 @@ pub mod rg {
             POLL_SO_PAPEL.store(so, Ordering::SeqCst);
             ST_NON_DESK.store(false, Ordering::SeqCst);
             poll(false);
-            if FRAME_DIRTY.load(Ordering::SeqCst) || CAP_DIRTY.load(Ordering::SeqCst) {
-                let lento = so && !CAP_DIRTY.load(Ordering::SeqCst);
-                SetTimer(h, T_RG + 1, if lento { papel_gap() as u32 } else { passo_ms() }, None);
+            let cap = CAP_DIRTY.load(Ordering::SeqCst);
+            if FRAME_DIRTY.load(Ordering::SeqCst) || cap {
+                let lento = so && !cap;
+                // ritmo sob carga: o poll já marcou este temporizador para quando a próxima montagem puder sair
+                if cap || lento || !LIMITADO.load(Ordering::Relaxed) {
+                    SetTimer(h, T_RG + 1, if lento { papel_gap() as u32 } else { passo_ms() }, None);
+                }
             }
             return LRESULT(0);
         }
@@ -371,6 +447,9 @@ pub mod rg {
                 return LRESULT(0);
             }
             r.tick += 1;
+            if r.tick % 4 == 0 {
+                avalia_ritmo(); // ~1 s
+            }
             if r.tick % 8 == 0 {
                 apply_affinity(); // ~2 s
             }
@@ -390,6 +469,10 @@ pub mod rg {
                 );
                 r.ms_soma = 0.0;
                 r.ms_max = 0.0;
+                let (gn, gus) = (gpu::N.swap(0, Ordering::Relaxed), gpu::US.swap(0, Ordering::Relaxed));
+                if gn > 0 {
+                    log!("vidro GPU: 10 s: {gn} peças pelo shader (média {:.2} ms de CPU cada)", gus as f64 / 1000.0 / gn as f64);
+                }
                 if r.tick % 240 == 0 {
                     let (n, mb) = capturas_mb();
                     log!("vidro real: {n} capturas segurando ~{mb:.0} MB");
@@ -475,10 +558,18 @@ pub mod rg {
                 preto: AtomicI32::new(-1),
                 ritmo: AtomicI32::new(0),
                 toque_at: AtomicU64::new(tick64()),
+                uso: Arc::new(Mutex::new(())),
             });
             let wk: Weak<WinCap> = Arc::downgrade(&c); // quadro atrasado depois de fechar não encontra nada
             pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pl, _| {
                 let Some(c) = wk.upgrade() else { return Ok(()) };
+                // fechando (ou fechada): não mexe mais na sessão nem no pool (ver WinCap::uso)
+                let uso = c.uso.clone();
+                let _uso = match uso.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                };
                 let Some(pl) = pl.as_ref() else { return Ok(()) };
                 let Ok(f) = pl.TryGetNextFrame() else { return Ok(()) };
                 let cs = f.ContentSize().unwrap_or_default();
@@ -927,7 +1018,37 @@ pub mod rg {
     /// Monta o fundo em tex: o papel de parede, a mesa e as janelas na ordem (só na área das peças)
     /// muda a cada montagem do fundo (e quando a tela montada é recriada): o desenho de uma peça só muda com ela
     static MONTAGEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    /// A tela montada tem o tamanho do monitor principal de quando o vidro ligou. Logo depois de ligar o PC o Windows às
+    /// vezes ainda está em 1024x768 (antes do driver da placa); quando a tela vira 3440x1440 a montagem ficava pequena e o
+    /// vidro sumia até reiniciar o Shell. Monitor mudou: refaz a tela montada no tamanho novo
+    fn conferir_tela() {
+        let r = rg();
+        if !r.ok {
+            return;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            if !GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+                return;
+            }
+        }
+        let m = mi.rcMonitor;
+        if (m.left, m.top, m.right, m.bottom) == (r.mon.left, r.mon.top, r.mon.right, r.mon.bottom) {
+            return;
+        }
+        log!("vidro real: a tela mudou ({}x{} -> {}x{}), refazendo a montagem", r.tex_w, r.tex_h, m.right - m.left, m.bottom - m.top);
+        r.ok = false;
+        r.tried = false;
+        r.screen = None;
+        r.target = None;
+        r.tex = None;
+        if init() {
+            ALL_DIRTY.store(true, Ordering::SeqCst);
+            CAP_DIRTY.store(true, Ordering::SeqCst);
+        }
+    }
     fn compose() {
+        conferir_tela();
         MONTAGEM.fetch_add(1, Ordering::SeqCst);
         let r = rg();
         let (Some(target), Some(util)) = (r.target.clone(), r.util.clone()) else { return };
@@ -1149,9 +1270,18 @@ pub mod rg {
         }
         let mut go = CAP_DIRTY.swap(false, Ordering::SeqCst);
         let so_papel = !go && POLL_SO_PAPEL.load(Ordering::SeqCst);
-        let lim = if so_papel { papel_gap() - 1.0 } else { 15.0 };
-        if !go && FRAME_DIRTY.load(Ordering::SeqCst) && crate::anim::now() - r.last_frame_compose >= lim {
-            go = true;
+        let limitado = !so_papel && LIMITADO.load(Ordering::Relaxed);
+        let lim = if so_papel { papel_gap() - 1.0 } else if limitado { LIM_GAP - 1.0 } else { 15.0 };
+        if !go && FRAME_DIRTY.load(Ordering::SeqCst) {
+            let passou = crate::anim::now() - r.last_frame_compose;
+            if passou >= lim {
+                go = true;
+            } else if limitado {
+                // ritmo sob carga: o último quadro não fica para trás quando a janela parar de mudar
+                unsafe {
+                    SetTimer(r.msg_wnd, T_RG + 1, (lim - passou).max(1.0) as u32, None);
+                }
+            }
         }
         if go {
             FRAME_DIRTY.store(false, Ordering::SeqCst);
@@ -1171,6 +1301,8 @@ pub mod rg {
                 }
             }
             let ms_ = crate::anim::now() - t0;
+            *SEG_MS.get() += ms_;
+            *SEG_N.get() += 1;
             r.ms_soma += ms_;
             r.ms_max = r.ms_max.max(ms_);
             static SLOW: Global<i32> = Global::new(0);
@@ -1414,7 +1546,8 @@ pub mod rg {
     /// Brilho especular da borda (o "rim" do Liquid Glass): a luz vem de cima; um fio nítido na beirada e um brilho
     /// suave que entra um pouco no vidro. Branco pré-multiplicado, desenhado por cima da peça.
     fn spec_for(w: i32, h: i32, rad: f32, px: f32, dark: bool) -> Option<ID2D1Bitmap> {
-        let key = format!("{w}|{h}|{rad:.1}|{px:.2}|{}", dark as i32);
+        let fio = comum::vidro::contorno(); // vidro_contorno (GitHub #3)
+        let key = format!("{w}|{h}|{rad:.1}|{px:.2}|{}|{fio:.2}", dark as i32);
         let r = rg();
         if let Some(b) = r.specs.get(&key) {
             return Some(b.clone());
@@ -1427,7 +1560,10 @@ pub mod rg {
         // fio fino como o do Dock real do macOS 26: no máximo 4 px, e bem mais fraco
         let band = (w.min(h) as f32 * 0.08).clamp(2.0 * px, 6.0 * px);
         let (lx, ly) = (0.0f32, -1.0f32);
-        let gain = if dark { 0.80 } else { 0.85 };
+        let gain = (if dark { 0.80 } else { 0.85 }) * fio;
+        if gain <= 0.001 {
+            return None;
+        }
         for y in 0..h {
             for x in 0..w {
                 let (sdf, nx, ny) = sdf_rr(x, y, w, h, rr_);
@@ -1520,7 +1656,7 @@ pub mod rg {
         }
     }
     /// Desenha uma peça: a tela atrás de [sx, sy, sx + w, sy + h] (px da tela capturada) em (ox, oy) do dc
-    unsafe fn draw_piece(dc: &ID2D1DeviceContext, ox: f32, oy: f32, sx: f32, sy: f32, w: f32, h: f32, rad: f32, px: f32, tint: Cor, with_tint: bool, min_frost: f32) {
+    unsafe fn draw_piece(dc: &ID2D1DeviceContext, ox: f32, oy: f32, sx: f32, sy: f32, w: f32, h: f32, rad: f32, px: f32, tint: Cor, with_tint: bool, min_frost: f32, piso: f32) {
         let s = current();
         let k = s.refraction.clamp(0.0, 1.0);
         // Filtro glassBackground do macOS 26 (guia, seção 29): faixa da borda 0,25 × H (teto 20 px); quanto puxa 0,8 × H
@@ -1537,8 +1673,18 @@ pub mod rg {
         let (mw, mh) = (w.ceil() as i32, h.ceil() as i32);
         let qw = if mw > 2 * STEP { (mw + STEP - 1) / STEP * STEP } else { mw };
         let qh = if mh > 2 * STEP { (mh + STEP - 1) / STEP * STEP } else { mh };
-        let map = map_for(qw, qh, rad, bezel, dmax, scale);
-        let (crop, blur, sat, disp, map_t) = (fx(dc, 0, &CLSID_D2D1Crop), fx(dc, 1, &CLSID_D2D1GaussianBlur), fx(dc, 2, &CLSID_D2D1Saturation), fx(dc, 3, &CLSID_D2D1DisplacementMap), fx(dc, 4, &CLSID_D2D12DAffineTransform));
+        if r.cromatico < 0 {
+            r.cromatico = (shell::setting("vidro_cromatico", "1") != "0") as i32;
+        }
+        // vidro_gpu=1: o shader do Direct3D 11 (backdrop_gpu.rs) faz o fundo, a lente, a dispersão e o brilho da borda
+        // numa passada; se não der, segue pela cadeia do D2D abaixo
+        let pela_gpu = gpu::desenhar(dc, ox, oy, sx, sy, w, h, rad, px, sigma, bezel, dmax, !with_tint, r.cromatico == 1);
+        let map = if pela_gpu { None } else { map_for(qw, qh, rad, bezel, dmax, scale) };
+        let (crop, blur, sat, disp, map_t) = if pela_gpu {
+            (None, None, None, None, None)
+        } else {
+            (fx(dc, 0, &CLSID_D2D1Crop), fx(dc, 1, &CLSID_D2D1GaussianBlur), fx(dc, 2, &CLSID_D2D1Saturation), fx(dc, 3, &CLSID_D2D1DisplacementMap), fx(dc, 4, &CLSID_D2D12DAffineTransform))
+        };
         if let (Some(crop), Some(blur), Some(sat), Some(disp), Some(map_t), Some(map), Some(screen)) = (crop, blur, sat, disp, map_t, map, r.screen.clone()) {
             crop.SetInput(0, &screen.cast::<ID2D1Image>().unwrap(), true);
             set_floats(&crop, D2D1_CROP_PROP_RECT.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &[sx - m, sy - m, sx + w + m, sy + h + m]);
@@ -1558,9 +1704,6 @@ pub mod rg {
             set_u32(&disp, D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32, D2D1_CHANNEL_SELECTOR_G.0 as u32);
             // Aberração cromática: na borda da lente cada cor dobra um pouco diferente (vermelho mais forte, azul mais
             // fraco); três deslocamentos, cada um só com o seu canal, somados. vidro_cromatico=0 desliga
-            if r.cromatico < 0 {
-                r.cromatico = (shell::setting("vidro_cromatico", "1") != "0") as i32;
-            }
             let pt0 = pt(ox, oy);
             let src = rf(sx, sy, sx + w, sy + h);
             let extra = if r.cromatico == 1 {
@@ -1604,10 +1747,16 @@ pub mod rg {
         };
         if with_tint {
             let mut t = adjust_tint(tint);
+            // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava
+            // um véu leitoso (medido contra um print do macOS 26 no mesmo papel). Fica só um resto dela
+            if pela_gpu && !ui::dark() && !s.tinted && min_frost <= 0.0 {
+                t.a *= gpu::tinta_claro();
+            }
             // peças com texto (Spotlight, Central): no mínimo 70 % da tinta normal; daí para cima segue o slider
             if min_frost > 0.0 {
                 t.a = t.a.max(tint.a * (0.70 + 0.6 * s.tint_k).min(1.0));
             }
+            t.a = t.a.max(piso.min(1.0)); // alertas e painéis de diálogo (Piece::piso)
             fill(t);
         }
         // véu branco de 5 % por dentro (some com a transparência no mínimo)
@@ -1621,8 +1770,8 @@ pub mod rg {
                 dc.FillRectangle(&rf(ox, oy, ox + w, oy + h), &nb);
             }
         }
-        if !with_tint {
-            // brilho especular da borda (as peças: quem desenha por cima faz o contorno)
+        if !with_tint && !pela_gpu {
+            // brilho especular da borda (as peças: quem desenha por cima faz o contorno; o shader já desenhou o dele)
             if let Some(sp) = spec_for(w.ceil() as i32, h.ceil() as i32, rad, px, ui::dark()) {
                 dc.DrawBitmap(&sp, Some(&rf(ox, oy, ox + w.ceil(), oy + h.ceil())), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
             }
@@ -1671,7 +1820,29 @@ pub mod rg {
             let (wx, wy) = ((wr.left - r.mon.left) as f32, (wr.top - r.mon.top) as f32);
             let (ox, oy) = (off.x as f32, off.y as f32);
             if e.pieces.is_empty() {
-                draw_piece(&dc, ox, oy, wx, wy, e.w, e.h, e.radius, px, e.tint_in, false, 0.0);
+                draw_piece(&dc, ox, oy, wx, wy, e.w, e.h, e.radius, px, e.tint_in, false, 0.0, 0.0);
+                // ícones de vidro (Dock, estilo Transparente/Tingido): uma lente do shader atrás de cada um, lendo a
+                // mesma tela de fundo, com a borda mais grossa que a do Dock (peça pequena e funda, como no macOS 26)
+                if !e.lentes.is_empty() && gpu::ligado() {
+                    let s = current();
+                    let k = s.refraction.clamp(0.0, 1.0);
+                    let sigma = (0.6 + 11.0 * s.tint_k).max(4.0) * px;
+                    // a lente tem a forma do ícone (superelipse do macOS, gpu::ICONE) e fica meio px por dentro, embaixo do
+                    // fio do próprio ícone: com o retângulo arredondado ela aparecia como um quadrado/segundo contorno
+                    gpu::ICONE.store(true, Ordering::Relaxed);
+                    for (l, lr) in &e.lentes {
+                        let d = 0.5 * px;
+                        let l = rf(l.left + d, l.top + d, l.right - d, l.bottom - d);
+                        let (lw, lh) = (l.right - l.left, l.bottom - l.top);
+                        if lw < 4.0 || lh < 4.0 {
+                            continue;
+                        }
+                        let hh = lw.min(lh);
+                        let rad = (*lr).min(hh / 2.0);
+                        gpu::desenhar(&dc, ox + l.left, oy + l.top, wx + l.left, wy + l.top, lw, lh, rad, px, sigma, hh * 0.50, hh * 1.30 * (0.4 + k), false, r.cromatico == 1);
+                    }
+                    gpu::ICONE.store(false, Ordering::Relaxed);
+                }
             } else if let Ok(f) = dc.GetFactory() {
                 for p in &e.pieces {
                     let (pw, ph) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
@@ -1694,7 +1865,7 @@ pub mod rg {
                     };
                     dc.PushLayer(&lp, None);
                     std::mem::ManuallyDrop::into_inner(lp.geometricMask);
-                    draw_piece(&dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.piece_tint, true, e.piece_frost);
+                    draw_piece(&dc, ox + p.r.left, oy + p.r.top, wx + p.r.left, wy + p.r.top, pw, ph, p.radius, px, e.piece_tint, true, e.piece_frost, p.piso);
                     dc.PopLayer();
                 }
             }
@@ -1757,4 +1928,6 @@ pub mod rg {
         }
         e.real = false;
     }
+
+    include!("backdrop_gpu.rs");
 }

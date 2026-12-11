@@ -59,9 +59,9 @@ pub struct App {
     pub icon: Vec<u8>,
     /// ícone do pacote do Mac (já tem a margem: desenha no tamanho cheio)
     pub mac: bool,
-    pub launched_at: u32,
+    pub launched_at: f64,
     pub aberto_em: u32,
-    pub attention_at: u32,
+    pub attention_at: f64,
     pub last_active: u32,
 }
 unsafe impl Send for App {}
@@ -178,19 +178,38 @@ fn exe_of_window(h: HWND) -> String {
     if !d.exe.is_empty() || d.pid == 0 {
         return d.exe;
     }
-    let exe = exe_of_process(d.pid);
+    let mut exe = exe_of_process(d.pid);
+    if let Some(s) = steam_de_helper(&exe) {
+        exe = s;
+    }
     if !exe.is_empty() {
         guarda(h, &d, |g| g.exe = exe.clone());
     }
     exe
+}
+/// Discord (Kappo, "Steam apps won't run from dock"): as janelas da Steam são do steamwebhelper.exe (Steam\bin\cef\...),
+/// e o Dock guardava ele ("Steam Client WebHelper"), que aberto sozinho não faz nada. Conta como o steam.exe da pasta da Steam.
+fn steam_de_helper(exe: &str) -> Option<String> {
+    if !exe.to_lowercase().ends_with("\\steamwebhelper.exe") {
+        return None;
+    }
+    let mut p = std::path::Path::new(exe).parent();
+    while let Some(d) = p {
+        let s = d.join("steam.exe");
+        if s.is_file() {
+            return Some(s.to_string_lossy().into_owned());
+        }
+        p = d.parent();
+    }
+    None
 }
 fn aumid_of_window(h: HWND) -> String {
     let d = guardado(h);
     // vale por 3 s: o LibreOffice usa a mesma janela da Central Inicial para o Writer, o Calc ou o Impress e troca
     // o AUMID dela; guardado para sempre, o Impress ficava no ícone do Writer (#421)
     let agora = unsafe { GetTickCount64() };
-    if !d.aumid.is_empty() && agora - d.aumid_em < 3000 {
-        return d.aumid;
+    if d.aumid_em != 0 && agora.saturating_sub(d.aumid_em) < 3000 {
+        return if !d.aumid.is_empty() { d.aumid } else { d.aumid_proc };
     }
     let mut out = String::new();
     unsafe {
@@ -198,7 +217,6 @@ fn aumid_of_window(h: HWND) -> String {
             out = prop_text(&ps, &PKEY_AppUserModel_ID);
         }
         if !out.is_empty() {
-            // o da janela pode chegar ou mudar logo depois de ela abrir: só fica guardado depois de 10 s
             if agora - d.desde > 10000 {
                 guarda(h, &d, |g| {
                     g.aumid = out.clone();
@@ -207,8 +225,13 @@ fn aumid_of_window(h: HWND) -> String {
             }
             return out;
         }
-        // app da Loja cuja janela não traz o AUMID (WhatsApp, WinUI/WebView2): o do processo
         if d.tem_aumid_proc {
+            if agora - d.desde > 10000 {
+                guarda(h, &d, |g| {
+                    g.aumid.clear();
+                    g.aumid_em = agora;
+                });
+            }
             return d.aumid_proc;
         }
         if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, d.pid) {
@@ -221,6 +244,10 @@ fn aumid_of_window(h: HWND) -> String {
             guarda(h, &d, |g| {
                 g.aumid_proc = out.clone();
                 g.tem_aumid_proc = true;
+                if agora - d.desde > 10000 {
+                    g.aumid.clear();
+                    g.aumid_em = agora;
+                }
             });
         }
     }
@@ -246,6 +273,7 @@ pub fn our_name(exe: &str) -> String {
         ("wacosclock.exe", "Relógio", "Clock"),
         ("wacosweather.exe", "Clima", "Weather"),
         ("wacosmaps.exe", "Mapas", "Maps"),
+        ("wacosappstore.exe", "App Store", "App Store"),
         ("wacossafari.exe", "Safari", "Safari"),
         ("wacoscontacts.exe", "Contatos", "Contacts"),
         ("wacosphotos.exe", "Fotos", "Photos"),
@@ -253,8 +281,21 @@ pub fn our_name(exe: &str) -> String {
         ("wacosmusic.exe", "Música", "Music"),
         ("wacosquicktime.exe", "QuickTime Player", "QuickTime Player"),
         ("wacosforcequit.exe", "Forçar Encerrar Aplicativos", "Force Quit Applications"),
+        ("wacosarchiveutility.exe", "Utilitário de Arquivamento", "Archive Utility"),
     ];
     NAMES.iter().find(|n| n.0 == f).map(|n| tr_pick(n.1, n.2)).unwrap_or_default()
+}
+/// o nome de um dos nossos apps pelo nome em inglês do atalho do Menu Iniciar (o WacOSSetup cria "Activity Monitor" e
+/// assim por diante): no Launchpad ele aparecia em inglês em qualquer idioma. Vazio: não é um dos nossos
+pub fn our_name_label(nome: &str) -> String {
+    const EXES: &[(&str, &str)] = &[
+        ("System Settings", "WacOSSettings.exe"), ("Activity Monitor", "WacOSActivityMonitor.exe"), ("Calculator", "WacOSCalculator.exe"),
+        ("Notes", "WacOSNotes.exe"), ("Screenshot", "WacOSScreenshot.exe"), ("Preview", "WacOSPreview.exe"), ("Reminders", "WacOSReminders.exe"),
+        ("Archive Utility", "WacOSArchiveUtility.exe"), ("Calendar", "WacOSCalendar.exe"), ("Clock", "WacOSClock.exe"), ("Weather", "WacOSWeather.exe"),
+        ("Maps", "WacOSMaps.exe"), ("Contacts", "WacOSContacts.exe"), ("Photos", "WacOSPhotos.exe"), ("Music", "WacOSMusic.exe"),
+        ("Force Quit Applications", "WacOSForceQuit.exe"),
+    ];
+    EXES.iter().find(|e| e.0.eq_ignore_ascii_case(nome.trim())).map(|e| our_name(e.1)).unwrap_or_default()
 }
 /// nomes dos nossos apps no idioma escolhido
 pub fn relabel() {
@@ -274,7 +315,12 @@ fn exe_name(exe: &str) -> String {
     if !o.is_empty() {
         return o;
     }
-    if let Some(d) = version_description(exe) {
+    let d = version_description(exe);
+    // o Helium e outros Chromium (chrome.exe que não é o da Google): o nome da pasta, não "Chrome"
+    if let Some(n) = comum::util::nome_chromium(exe, d.as_deref().unwrap_or("")) {
+        return n;
+    }
+    if let Some(d) = d {
         return d;
     }
     let f = base_name(exe);
@@ -430,7 +476,9 @@ pub fn id_of_window(h: HWND) -> String {
         return fe;
     }
     let cls = shell::class_name(h);
-    if (cls == "CabinetWClass" || cls == "ArquivosJanela") && !fe.is_empty() {
+    // "Só o Dock e a barra de menus": o Explorador continua sendo o gerenciador de arquivos e aparece como ele mesmo; só as
+    // janelas do próprio Finder contam para o ícone do Finder
+    if (cls == "ArquivosJanela" || (cls == "CabinetWClass" && !shell::so_dock())) && !fe.is_empty() {
         return fe; // janela do Explorador conta como do Finder
     }
     let a = aumid_of_window(h);
@@ -520,7 +568,7 @@ pub fn of_window(h: HWND) -> Option<&'static mut App> {
     if chrome_exe(&exe) {
         return None; // PR #355: um perfil do Chrome não cai no ícone de outro
     }
-    list().iter_mut().find(|a| !a.exe.is_empty() && a.exe == exe)
+    list().iter_mut().find(|a| !a.exe.is_empty() && same_app_exe(&lower(&a.exe), &exe))
 }
 /// grava atômica (.tmp + troca); nunca no modo foto
 fn gravar_texto(path: &str, s: &str) {
@@ -620,16 +668,82 @@ fn mapas_no_dock() -> bool {
     log!("dock: Mapas fixado (padrão)");
     true
 }
+/// browsers and browser PWA hosts that share one .exe across multiple apps or profiles
+fn is_shared_browser_exe(exe_lower: &str) -> bool {
+    let b = base_name(exe_lower);
+    matches!(
+        b,
+        "chrome.exe"
+            | "chrome_proxy.exe"
+            | "msedge.exe"
+            | "msedge_proxy.exe"
+            | "brave.exe"
+            | "brave_proxy.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "chromium.exe"
+            | "thorium.exe"
+            | "arc.exe"
+            | "yandex.exe"
+            | "browser.exe"
+            | "firefox.exe"
+            | "zen.exe"
+            | "floorp.exe"
+            | "waterfox.exe"
+    )
+}
+/// strip a trailing versioned app folder (`...\app-1.2.3\foo.exe` -> `...\foo.exe`)
+fn strip_app_version_dir(exe_lower: &str) -> String {
+    let Some(slash) = exe_lower.rfind('\\') else { return exe_lower.to_string() };
+    let parent = &exe_lower[..slash];
+    let Some(prev) = parent.rfind('\\') else { return exe_lower.to_string() };
+    let seg = &parent[prev + 1..];
+    let is_ver_seg = seg.strip_prefix("app-").is_some_and(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || (seg.contains('.') && seg.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    if is_ver_seg {
+        format!("{}\\{}", &parent[..prev], &exe_lower[slash + 1..])
+    } else {
+        exe_lower.to_string()
+    }
+}
+/// true when two .exe paths belong to the same single-app install (exact, stub <-> app-x.y.z, or Squirrel Update.exe)
+pub(super) fn same_app_exe(pinned_lower: &str, win_lower: &str) -> bool {
+    if pinned_lower.is_empty() || win_lower.is_empty() {
+        return false;
+    }
+    if pinned_lower == win_lower {
+        return true;
+    }
+    if is_shared_browser_exe(pinned_lower) || is_shared_browser_exe(win_lower) {
+        return false;
+    }
+    if strip_app_version_dir(pinned_lower) == strip_app_version_dir(win_lower) {
+        return true;
+    }
+    // Squirrel Update.exe stub (`...\discord\update.exe`) <-> `...\discord\app-1.0.9270\discord.exe`
+    let (ps, ws) = (pinned_lower.rfind('\\'), win_lower.rfind('\\'));
+    if let (Some(pi), Some(wi)) = (ps, ws) {
+        if &pinned_lower[pi + 1..] == "update.exe" {
+            let pdir = &pinned_lower[..pi];
+            let wnorm = strip_app_version_dir(win_lower);
+            if let Some(wni) = wnorm.rfind('\\') {
+                return &wnorm[..wni] == pdir;
+            }
+        }
+        if &win_lower[wi + 1..] == "update.exe" {
+            let wdir = &win_lower[..wi];
+            let pnorm = strip_app_version_dir(pinned_lower);
+            if let Some(pni) = pnorm.rfind('\\') {
+                return &pnorm[..pni] == wdir;
+            }
+        }
+    }
+    false
+}
 /// issue #49: um .exe que é um app só (não navegador Chromium, não app da Loja nem o hospedeiro UWP)
 fn exe_de_um_app(exe_lower: &str) -> bool {
-    static CACHE: Global<Option<HashMap<String, bool>>> = Global::new(None);
-    let c = CACHE.get().get_or_insert_with(HashMap::new);
-    if let Some(v) = c.get(exe_lower) {
-        return *v;
-    }
-    let um = !exe_lower.is_empty() && !exe_lower.contains("\\windowsapps\\") && !exe_lower.contains("applicationframehost.exe") && !jogos::programa_chromium(exe_lower);
-    c.insert(exe_lower.into(), um);
-    um
+    !exe_lower.is_empty() && !exe_lower.contains("\\windowsapps\\") && !exe_lower.contains("applicationframehost.exe") && !is_shared_browser_exe(exe_lower)
 }
 fn assinatura() -> String {
     let mut s_ = String::new();
@@ -668,9 +782,10 @@ pub fn refresh() -> bool {
         if !id_fixo {
             // PR #355: o Chrome só cai no ícone fixo do próprio .exe com o perfil padrão; os outros perfis ficam à parte
             if let Some(a) = list().iter().find(|a| {
+                let a_exe = lower(&a.exe);
                 a.id != id
-                    && !a.exe.is_empty()
-                    && lower(&a.exe) == exe
+                    && !a_exe.is_empty()
+                    && same_app_exe(&a_exe, &exe)
                     && if chrome_exe(&exe) { a.pinned && a.id == exe && id == "aumid:chrome" } else { !id.starts_with("aumid:") || !a.id.starts_with("aumid:") || (a.pinned && exe_de_um_app(&exe)) }
             }) {
                 id = a.id.clone();
@@ -717,9 +832,9 @@ pub fn refresh() -> bool {
         exe_of.insert(id, exe);
     }
     let before = assinatura();
-    let (mut chrome_mudou, mut salvar_perfis) = (false, false);
-    // PR #355: o ícone do perfil do Chrome (a janela traz o "Google Profile.ico")
-    let chrome_icone = |a: &mut App, chrome_mudou: &mut bool, salvar: &mut bool| {
+    let mut dirty_icons: Vec<String> = Vec::new();
+    let mut salvar_perfis = false;
+    let chrome_icone = |a: &mut App, dirty: &mut Vec<String>, salvar: &mut bool| {
         if a.wins.is_empty() || !a.chrome_icon.is_empty() || !chrome_browser(&a.id, &a.exe) {
             return;
         }
@@ -728,34 +843,45 @@ pub fn refresh() -> bool {
             a.chrome_icon = icon;
             a.icon.clear();
             a.mac = false;
-            *chrome_mudou = true;
+            if !dirty.contains(&a.id) {
+                dirty.push(a.id.clone());
+            }
             *salvar |= a.pinned;
         }
     };
     for a in list().iter_mut() {
-        // PR #498 (shawn89890916): o app reabriu, ou mostrou a janela principal depois de uma auxiliar: a janela nova
-        // pode anunciar outro ícone mesmo com o mesmo id e o mesmo número de janelas: o ícone automático é relido
         if !a.icon.is_empty() && !a.mac {
             if let Some(novas) = found.get(&a.id) {
                 if novas.iter().any(|w| !a.wins.iter().any(|v| v.hwnd == w.hwnd)) {
                     a.icon.clear();
-                    chrome_mudou = true;
+                    if !dirty_icons.contains(&a.id) {
+                        dirty_icons.push(a.id.clone());
+                    }
                 }
             }
         }
         a.wins = found.get(&a.id).cloned().unwrap_or_default();
         if !a.wins.is_empty() {
-            a.launched_at = 0;
+            a.launched_at = 0.0;
             a.recent = false;
+            if a.pinned {
+                if let Some(win_exe) = exe_of.get(&a.id).filter(|e| !e.is_empty()) {
+                    let cur_exe = lower(&a.exe);
+                    if cur_exe.is_empty() || (!is_shared_browser_exe(win_exe) && cur_exe != *win_exe && same_app_exe(&cur_exe, win_exe)) {
+                        a.exe = win_exe.clone();
+                        salvar_perfis = true;
+                    }
+                }
+            }
         }
-        chrome_icone(a, &mut chrome_mudou, &mut salvar_perfis);
+        chrome_icone(a, &mut dirty_icons, &mut salvar_perfis);
     }
     for id in &order {
         if list().iter().any(|a| &a.id == id) {
             continue;
         }
         let mut x = App { id: id.clone(), exe: exe_of.get(id).cloned().unwrap_or_default(), wins: found[id].clone(), ..Default::default() };
-        chrome_icone(&mut x, &mut chrome_mudou, &mut salvar_perfis);
+        chrome_icone(&mut x, &mut dirty_icons, &mut salvar_perfis);
         let pacote = id.starts_with("aumid:");
         x.launch = if pacote { format!("shell:AppsFolder\\{}", aumid_of_window(x.wins[0].hwnd)) } else { exe_of_window(x.wins[0].hwnd) };
         let mut arq = our_name(if pacote { &x.exe } else { &x.launch });
@@ -806,17 +932,17 @@ pub fn refresh() -> bool {
             });
         }
         log!("dock: aberto {} ({})", x.name, x.id);
+        let new_id = x.id.clone();
         list().push(x);
-        chrome_mudou = true; // PR #498: um id que saiu do Dock ainda pode ter um bitmap em cache
+        if !dirty_icons.contains(&new_id) {
+            dirty_icons.push(new_id);
+        }
     }
-    // sem seção de recentes: o app que não está fixo sai do Dock assim que fecha (só fica enquanto abre)
     recent().clear();
-    let now = unsafe { GetTickCount() };
-    list().retain(|a| a.pinned || !a.wins.is_empty() || (a.launched_at != 0 && now.wrapping_sub(a.launched_at) <= 20000));
-    // ordem: fixos (na ordem do usuário), depois abertos
+    let now_anim = crate::anim::now();
+    list().retain(|a| a.pinned || !a.wins.is_empty() || (a.launched_at > 0.0 && now_anim - a.launched_at <= 20000.0));
     let (p, o): (Vec<App>, Vec<App>) = std::mem::take(list()).into_iter().partition(|a| a.pinned);
     *list() = p.into_iter().chain(o).collect();
-    // issue #368: entrou ou saiu um perfil do Chrome (um só <-> dois ou mais): os ícones do Chrome trocam de estilo
     static PERFIS_ANTES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
     let perfis = chrome_perfis() as i32;
     let antes = PERFIS_ANTES.swap(perfis, Ordering::Relaxed);
@@ -824,16 +950,19 @@ pub fn refresh() -> bool {
         for a in list().iter_mut().filter(|a| chrome_browser(&a.id, &a.exe)) {
             a.icon.clear();
             a.mac = false;
+            if !dirty_icons.contains(&a.id) {
+                dirty_icons.push(a.id.clone());
+            }
         }
-        chrome_mudou = true;
     }
     if salvar_perfis {
         save();
     }
-    if chrome_mudou {
-        crate::dock::icons_changed();
+    let changed = !dirty_icons.is_empty() || before != assinatura();
+    if changed {
+        crate::dock::apps_changed(&dirty_icons);
     }
-    chrome_mudou || before != assinatura()
+    changed
 }
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
@@ -950,6 +1079,47 @@ pub fn custom_icon(name: &str, exe: &str) -> String {
 pub fn has_custom_icon(name: &str, exe: &str) -> bool {
     !custom_icon(name, exe).is_empty()
 }
+/// "Usar Ícone do App" (Dock > Opções): o app fica com o ícone dele mesmo em vez do ícone do tema (icones\sequoia,
+/// tahoe...). Antes não havia como: quem gostava do ícone do Spotify perdia ele para o Spotify.png do pacote, e
+/// "Restaurar Ícone Original" só apagava o ícone escolhido. Desligado por padrão; ajuste icone_do_app = "|chave|chave|"
+fn app_icon_key(name: &str, exe: &str) -> String {
+    custom_keys(name, exe).first().map(|k| format!("|{}|", lower(k))).unwrap_or_default()
+}
+pub fn uses_app_icon(name: &str, exe: &str) -> bool {
+    let k = app_icon_key(name, exe);
+    !k.is_empty() && shell::setting("icone_do_app", "").contains(&k)
+}
+/// avisa "ShellIconeMudou" (todo mundo relê os ícones)
+pub fn set_uses_app_icon(name: &str, exe: &str, on: bool) {
+    let k = app_icon_key(name, exe);
+    if k.is_empty() || uses_app_icon(name, exe) == on {
+        return;
+    }
+    let mut v = shell::setting("icone_do_app", "");
+    if on {
+        if v.is_empty() {
+            v.push('|');
+        }
+        v += &k[1..];
+    } else if let Some(at) = v.find(&k) {
+        v.replace_range(at..at + k.len() - 1, "");
+    }
+    if v == "|" {
+        v.clear();
+    }
+    shell::set_setting("icone_do_app", &v);
+    log!("ícone: {name} usa o ícone {}", if on { "do próprio app" } else { "do tema" });
+    avisar_icone_mudou();
+}
+pub fn is_custom_icon_path(path: &str) -> bool {
+    let dir = custom_icon_dir();
+    !dir.is_empty() && path.len() >= dir.len() && path.as_bytes()[..dir.len()].eq_ignore_ascii_case(dir.as_bytes())
+}
+pub fn load_custom_icon(path: &str) -> Option<ui::Img> {
+    let mut img = ui::load_png(path)?;
+    ui::normalize_mac_icon(&mut img);
+    Some(img)
+}
 /// PNG (BGRA pré-multiplicado na memória; o arquivo vai com alfa normal)
 pub fn save_png(path: &str, w_: u32, h: u32, pbgra: &[u8]) -> bool {
     let mut px = pbgra.to_vec();
@@ -993,11 +1163,12 @@ pub fn save_png(path: &str, w_: u32, h: u32, pbgra: &[u8]) -> bool {
     ok
 }
 /// lê a imagem escolhida, deixa quadrada (centrada), no máximo 512 px, e grava nos nomes do app
-fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
+pub(crate) fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
     let ext = src.to_lowercase();
     let icon = [".ico", ".exe", ".dll", ".lnk"].iter().any(|e| ext.ends_with(e));
-    let mut img = if icon { ui::shell_image(src, 256, true) } else { ui::load_photo(src, 512) };
-    if img.is_none() && !icon {
+    let icns = ext.ends_with(".icns"); // ícone do macOS: a maior imagem de dentro (icns.rs)
+    let mut img = if icns { crate::icns::load(src, 512) } else if icon { ui::shell_image(src, 256, true) } else { ui::load_photo(src, 512) };
+    if img.is_none() && !icon && !icns {
         img = ui::shell_image(src, 256, true);
     }
     let Some(mut img) = img.filter(|i| i.w > 0 && i.h > 0 && i.px.len() >= (i.w * i.h * 4) as usize) else {
@@ -1007,18 +1178,8 @@ fn save_custom_icon(name: &str, exe: &str, src: &str) -> bool {
     if icon {
         ui::trim_to_square(&mut img);
     }
-    if img.w != img.h {
-        let s_ = img.w.max(img.h);
-        let mut sq = vec![0u8; (s_ * s_ * 4) as usize];
-        let (ox, oy) = ((s_ - img.w) / 2, (s_ - img.h) / 2);
-        for y in 0..img.h {
-            let d = (((y + oy) * s_ + ox) * 4) as usize;
-            let o = (y * img.w * 4) as usize;
-            sq[d..d + (img.w * 4) as usize].copy_from_slice(&img.px[o..o + (img.w * 4) as usize]);
-        }
-        img = ui::Img { w: s_, h: s_, px: sq };
-    }
     ui::downscale(&mut img, 512);
+    ui::normalize_mac_icon(&mut img);
     let dir = custom_icon_dir();
     if dir.is_empty() {
         return false;
@@ -1088,22 +1249,32 @@ pub fn pick_file(name: &str, tipos: &str) -> Option<String> {
         out
     }
 }
-/// Dock/Launchpad > Alterar Ícone…: o Finder em modo escolher (ou a janela de Abrir do Windows), numa thread
+/// Dock/Launchpad > Alterar Ícone…: abre o seletor nativo (local primeiro; catálogo online opcional).
 pub fn choose_icon(name: &str, exe: &str) {
     if shell::foto() {
         return;
     }
+    if crate::iconpicker::show(name, exe) {
+        return;
+    }
     let (name, exe) = (name.to_string(), exe.to_string());
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || pick_local_icon(name, exe));
+}
+pub(crate) fn pick_local_icon(name: String, exe: String) {
+    unsafe {
         let finder = format!("{}\\{}", shell::dir(), nomes::EXE_FINDER);
         if std::path::Path::new(&finder).exists() {
             let res = std::env::temp_dir().join(format!("ico{}.tmp", GetTickCount()));
             let res = res.to_string_lossy().into_owned();
             let start = crate::menubar::known_folder(&FOLDERID_Pictures);
-            let q = |s: &str| format!("\"{s}\"");
-            let tipos = format!("{}|*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic||{}|*.ico;*.exe;*.dll", tr("Imagens"), tr("Ícones e programas"));
-            let cmd = format!("{} {} --escolher abrir --tipos {} --tipo 0 --ok {} --resultado {}", q(&finder), q(&start), q(&tipos), q(&tr("Escolher")), q(&res));
-            if let Ok(mut ch) = std::process::Command::new(&finder).raw_arg(cmd.splitn(2, ' ').nth(1).unwrap_or("")).spawn() {
+            let tipos = format!("{}|*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.icns||{}|*.icns;*.ico;*.exe;*.dll", tr("Imagens"), tr("Ícones e programas"));
+            if let Ok(mut ch) = std::process::Command::new(&finder)
+                .arg(&start)
+                .args(["--escolher", "abrir", "--tipos", &tipos, "--tipo", "0"])
+                .arg("--ok").arg(tr("Escolher"))
+                .arg("--resultado").arg(&res)
+                .spawn()
+            {
                 let _ = AllowSetForegroundWindow(ch.id());
                 let code = ch.wait().ok().and_then(|s| s.code()).unwrap_or(1);
                 let mut path = String::new();
@@ -1124,7 +1295,7 @@ pub fn choose_icon(name: &str, exe: &str) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
             let (imgs, icos) = (wz(&tr("Imagens")), wz(&tr("Ícones e programas")));
-            let f = [COMDLG_FILTERSPEC { pszName: pc(&imgs), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic") }, COMDLG_FILTERSPEC { pszName: pc(&icos), pszSpec: w!("*.ico;*.exe;*.dll") }];
+            let f = [COMDLG_FILTERSPEC { pszName: pc(&imgs), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.icns") }, COMDLG_FILTERSPEC { pszName: pc(&icos), pszSpec: w!("*.icns;*.ico;*.exe;*.dll") }];
             let _ = dlg.SetFileTypes(&f);
             let t = wz(&tr("Escolha o novo ícone de “%ls”").replace("%ls", &name));
             let _ = dlg.SetTitle(pc(&t));
@@ -1143,7 +1314,7 @@ pub fn choose_icon(name: &str, exe: &str) {
             }
         }
         CoUninitialize();
-    });
+    }
 }
 pub fn restore_icon(name: &str, exe: &str) {
     let dir = custom_icon_dir();
@@ -1175,6 +1346,10 @@ fn pack_icon_for(a: &App) -> String {
     let own = custom_icon(if a.finder { "Finder" } else { &a.name }, if a.finder { "" } else if a.exe.is_empty() { &a.id } else { &a.exe });
     if !own.is_empty() {
         return own;
+    }
+    // "Usar Ícone do App": sem o ícone do tema, fica o do próprio programa (ensure_icon segue para o ícone do Windows)
+    if !a.finder && uses_app_icon(&a.name, if a.exe.is_empty() { &a.id } else { &a.exe }) {
+        return String::new();
     }
     static PACK: Global<(i32, Option<HashMap<String, String>>)> = Global::new((-1, None));
     let (loaded, pack) = PACK.get();
@@ -1279,7 +1454,10 @@ pub fn ensure_icon(a: &mut App, px: i32) {
     }
     let png = pack_icon_for(a);
     if !png.is_empty() {
-        if let Some(i) = ui::load_png(&png) {
+        if let Some(mut i) = ui::load_png(&png) {
+            if is_custom_icon_path(&png) {
+                ui::normalize_mac_icon(&mut i);
+            }
             (a.iw, a.ih, a.icon, a.mac) = (i.w, i.h, i.px, true);
             return;
         }
@@ -1375,12 +1553,21 @@ fn expand_known_folder(p: &str) -> String {
 }
 /// app empacotado ("shell:AppsFolder\<AUMID com !>") pelo ativador do Windows, numa thread
 pub fn activate_packaged(target: &str, args: &str) -> bool {
+    activate_packaged_inner(target, args, true)
+}
+
+pub(crate) fn activate_packaged_retry(target: &str) -> bool {
+    activate_packaged_inner(target, "", false)
+}
+
+fn activate_packaged_inner(target: &str, args: &str, allow_explorer: bool) -> bool {
     let Some(id) = target.strip_prefix("shell:AppsFolder\\") else { return false };
     if !id.contains('!') {
         return false;
     }
     let done = Arc::new(AtomicBool::new(false));
-    if mesa::standalone() {
+    let retry = allow_explorer && args.is_empty() && mesa::standalone();
+    if retry {
         let (id, done) = (id.to_string(), done.clone());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -1400,7 +1587,10 @@ pub fn activate_packaged(target: &str, args: &str) -> bool {
         done.store(true, Ordering::Relaxed);
         match r {
             Ok(pid) => log!("app empacotado aberto em {} ms (pid {pid}): {id}", GetTickCount() - t0),
-            Err(e) => log!("app empacotado não abriu pelo ativador (0x{:08X}, {} ms): {id}", e.code().0 as u32, GetTickCount() - t0),
+            Err(ref e) => log!("app empacotado não abriu pelo ativador (0x{:08X}, {} ms): {id}", e.code().0 as u32, GetTickCount() - t0),
+        }
+        if r.is_err() && retry {
+            shell::na_interface(Box::new(move || mesa::need_explorer(&id)));
         }
         CoUninitialize();
     });
@@ -1504,7 +1694,7 @@ pub fn launch_no_occlusion(target: &str, args: &str, exe_hint: &str) -> bool {
     true
 }
 /// app da Loja guardado pelo caminho do .exe dentro de WindowsApps: o AUMID pelo nome da pasta e o AppxManifest
-fn packaged_aumid(path: &str) -> String {
+pub(crate) fn packaged_aumid(path: &str) -> String {
     let low = path.to_lowercase();
     let Some(w_) = low.find("\\windowsapps\\") else { return String::new() };
     let f0 = w_ + 13;
@@ -1517,7 +1707,14 @@ fn packaged_aumid(path: &str) -> String {
     let pfn = format!("{}_{}", &folder[..u], &folder[pubi + 2..]);
     let want = base_name(path).to_lowercase();
     let mut app_id = String::new();
-    if let Ok(x) = std::fs::read(format!("{}\\AppxManifest.xml", &path[..f1])) {
+    // a pasta gravada pode ser de uma versão que a atualização do app já apagou (Claude 8.x no Dock com o 18.x
+    // instalado): o manifesto vem então da pasta instalada agora. Sem manifesto, nada de chutar "App": o id errado não
+    // abre (0x80270254) e o Dock nem chegava a tentar o destino gravado, que estava certo
+    let manifesto = std::fs::read(format!("{}\\AppxManifest.xml", &path[..f1]))
+        .ok()
+        .or_else(|| ui::pasta_do_pacote(&pfn).and_then(|d| std::fs::read(format!("{d}\\AppxManifest.xml")).ok()));
+    let Some(x) = manifesto else { return String::new() };
+    {
         if x.len() <= 16 * 1024 * 1024 {
             let x = String::from_utf8_lossy(&x).into_owned();
             let lx = x.to_lowercase();
@@ -1611,6 +1808,35 @@ fn newest_version(path: &str) -> String {
         prefix += &format!("\\{}", parts[i]);
     }
     let r = format!("{prefix}\\{}", parts.last().unwrap());
+    // stub launcher (`...\Gemini\Gemini.exe` or `...\Discord\Discord.exe`) -> newest `app-*\<file>` if present
+    if let Some(slash) = r.rfind('\\') {
+        let dir = &r[..slash];
+        let file = &r[slash + 1..];
+        let mut best_sub = String::new();
+        let mut best_v = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let n = e.file_name().to_string_lossy().into_owned();
+                if !n.to_lowercase().starts_with("app-") {
+                    continue;
+                }
+                let cand = format!("{dir}\\{n}\\{file}");
+                if exists(&cand) {
+                    let v = ver_nums(&n);
+                    if v > best_v {
+                        best_v = v;
+                        best_sub = cand;
+                    }
+                }
+            }
+        }
+        if !best_sub.is_empty() {
+            return best_sub;
+        }
+    }
     if exists(&r) {
         r
     } else {
@@ -1636,13 +1862,36 @@ fn our_app(path: &str) -> String {
     }
     mine
 }
+/// app da Loja: WindowsApps\Nome_versão_arquitetura__editor muda a cada atualização e a pasta antiga some; a
+/// WindowsApps não deixa listar (o newest_version não acha a nova), então a pasta de agora vem do pacote instalado
+fn windowsapps_atual(path: &str) -> String {
+    let low = path.to_lowercase();
+    let Some(w_) = low.find("\\windowsapps\\") else { return path.into() };
+    if exists(path) {
+        return path.into();
+    }
+    let f0 = w_ + 13;
+    let Some(f1) = path[f0..].find('\\').map(|x| x + f0) else { return path.into() };
+    let folder = &path[f0..f1];
+    let (Some(u), Some(pubi)) = (folder.find('_'), folder.rfind("__")) else { return path.into() };
+    if pubi <= u {
+        return path.into();
+    }
+    let Some(dir) = ui::pasta_do_pacote(&format!("{}_{}", &folder[..u], &folder[pubi + 2..])) else { return path.into() };
+    let novo = format!("{dir}{}", &path[f1..]);
+    if exists(&novo) {
+        novo
+    } else {
+        path.into()
+    }
+}
 fn heal(a: &mut App) -> bool {
     if a.finder {
         return false;
     }
-    let exe = if a.exe.is_empty() { String::new() } else { our_app(&newest_version(&a.exe)) };
+    let exe = if a.exe.is_empty() { String::new() } else { our_app(&newest_version(&windowsapps_atual(&a.exe))) };
     let launch_is_path = a.launch.len() > 4 && a.launch.as_bytes()[1] == b':' && a.launch.to_lowercase().ends_with(".exe");
-    let launch = if launch_is_path { our_app(&newest_version(&a.launch)) } else { a.launch.clone() };
+    let launch = if launch_is_path { our_app(&newest_version(&windowsapps_atual(&a.launch))) } else { a.launch.clone() };
     if lower(&exe) == lower(&a.exe) && launch == a.launch {
         return false;
     }
@@ -1716,6 +1965,10 @@ pub fn espera_abrir() {
     if ABRINDO_EV.load(Ordering::Relaxed) == 0 {
         let ev = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(abriu_janela), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio()) };
         ABRINDO_EV.store(ev.0 as isize, Ordering::Relaxed);
+        // os apps com a animação de abrir (Terminal, Calculadora, Monitor...) aparecem escondidos (DWMWA_CLOAK) e só
+        // depois descobrem: no EVENT_OBJECT_SHOW a janela ainda está escondida e o is_taskbar_window recusa. Sem ouvir o
+        // EVENT_OBJECT_UNCLOAKED, o app aberto pelo Dock ou pelo Spotlight ficava atrás da janela da frente
+        unsafe { SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(abriu_janela), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio()) };
     }
 }
 pub fn launch(a: &mut App, args: &str) {
@@ -1723,9 +1976,8 @@ pub fn launch(a: &mut App, args: &str) {
         return;
     }
     espera_abrir();
-    let now = unsafe { GetTickCount() };
-    a.launched_at = now;
-    a.aberto_em = now;
+    a.launched_at = crate::anim::now();
+    a.aberto_em = unsafe { GetTickCount() };
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -1774,7 +2026,12 @@ fn launch_now(mut a: App, args: &str) {
         }
     }
     for c in [&a.launch, &a.exe] {
-        let aumid = packaged_aumid(c);
+        // o AUMID já guardado em launch vale mais que o deduzido do caminho do exe: depois de uma atualização da Loja a
+        // pasta antiga some, o AppxManifest não abre e packaged_aumid cai no "!App" (0x80270254 no ativador)
+        let aumid = match c.strip_prefix("shell:AppsFolder\\") {
+            Some(id) if id.contains('!') => id.to_string(),
+            _ => packaged_aumid(c),
+        };
         if aumid.is_empty() {
             continue;
         }
@@ -1799,9 +2056,18 @@ fn launch_now(mut a: App, args: &str) {
         log!("dock: abrindo {}", a.name);
         return;
     }
-    let (lw2, aw) = (wz(&a.launch), wz(args));
+    // fixado antes desta build pelo steamwebhelper.exe: abre a Steam de verdade
+    let alvo = steam_de_helper(&a.launch).unwrap_or_else(|| a.launch.clone());
+    // Discord (Kappo): jogos fixados pelo .exe abriam com a pasta do Shell como pasta atual e muitos não iniciam
+    // (procuram os arquivos ao lado). Um .exe abre na pasta dele, como o atalho do Windows faz.
+    let pasta = if alvo.to_lowercase().ends_with(".exe") && alvo.contains('\\') {
+        alvo[..alvo.rfind('\\').unwrap_or(0)].to_string()
+    } else {
+        String::new()
+    };
+    let (lw2, aw, dw) = (wz(&alvo), wz(args), wz(&pasta));
     unsafe {
-        ShellExecuteW(None, w!("open"), pc(&lw2), if args.is_empty() { PCWSTR::null() } else { pc(&aw) }, PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, w!("open"), pc(&lw2), if args.is_empty() { PCWSTR::null() } else { pc(&aw) }, if pasta.is_empty() { PCWSTR::null() } else { pc(&dw) }, SW_SHOWNORMAL);
     }
     log!("dock: abrindo {}", a.name);
 }
@@ -1835,6 +2101,8 @@ pub fn activate(a: &mut App) {
         launch(a, "");
         return;
     }
+    // jogo em tela cheia no mesmo monitor (Fortnite, 07/12/2026): sai da frente antes (seletor, Dock, Launchpad)
+    crate::jogo::minimizar_para(a.wins[0].hwnd);
     unsafe {
         let back: Vec<HWND> = a.wins.iter().filter(|w_| is_hidden(w_.hwnd)).map(|w_| w_.hwnd).collect();
         if !back.is_empty() {
@@ -1996,10 +2264,10 @@ pub fn pin_path(path: &str, at: i32) -> bool {
     } else {
         low.clone()
     };
-    if let Some(a) = list().iter().find(|a| !a.finder && (a.id == id || (!t.is_empty() && !chrome_exe(&t) && lower(&a.exe) == t))) {
+    if let Some(a) = list().iter().find(|a| !a.finder && (a.id == id || (!t.is_empty() && !chrome_exe(&t) && same_app_exe(&lower(&a.exe), &t)))) {
         if !a.pinned {
             let i = a.id.clone();
-            set_pinned(&i, true);
+            fixa_em(&i, at);
         }
         return true;
     }
@@ -2016,11 +2284,22 @@ pub fn pin_path(path: &str, at: i32) -> bool {
     save();
     true
 }
+/// app aberto (ou recente) que passa a ficar fixo: vai para o fim dos fixos e, com `at` (índice em list(), -1 = no
+/// fim), para antes do app desse índice. Quem já estava fixo não sai do lugar.
+fn fixa_em(id: &str, at: i32) {
+    set_pinned(id, true);
+    if let Some(idx) = list().iter().position(|a| a.id == id) {
+        if at >= 1 && (at as usize) < idx {
+            move_app(idx, at as usize);
+        }
+    }
+}
 /// issue #556: um app do Launchpad (item de shell:AppsFolder) fica fixo no Dock sem precisar abrir. Programa com .exe
-/// vai pelo pin_path; app da Loja/AUMID entra pelo id "aumid:" (o mesmo de um atalho com AUMID solto no Dock)
-pub fn pin_apps_folder(parsing: &str, name: &str) -> bool {
+/// vai pelo pin_path; app da Loja/AUMID entra pelo id "aumid:" (o mesmo de um atalho com AUMID solto no Dock). `at`:
+/// antes do app desse índice em list() (arrastado do Launchpad para o Dock); -1 = no fim dos fixos
+pub fn pin_apps_folder(parsing: &str, name: &str, at: i32) -> bool {
     if parsing.to_lowercase().ends_with(".exe") && std::path::Path::new(parsing).exists() {
-        return pin_path(parsing, -1);
+        return pin_path(parsing, at);
     }
     if parsing.is_empty() {
         return false;
@@ -2029,13 +2308,28 @@ pub fn pin_apps_folder(parsing: &str, name: &str) -> bool {
     if let Some(a) = list().iter().find(|a| !a.finder && a.id == id) {
         if !a.pinned {
             let i = a.id.clone();
-            set_pinned(&i, true);
+            fixa_em(&i, at);
         }
         return true;
     }
-    let x = App { id, launch: format!("shell:AppsFolder\\{parsing}"), name: name.to_string(), pinned: true, ..Default::default() };
+    let mut exe = String::new();
+    let full = format!("shell:AppsFolder\\{parsing}");
+    unsafe {
+        let fw = wz(&full);
+        if let Ok(si) = SHCreateItemFromParsingName::<_, _, IShellItem2>(pc(&fw), None) {
+            if let Ok(p) = si.GetString(&PKEY_Link_TargetParsingPath) {
+                let raw = from_w(p.as_wide());
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                if raw.to_lowercase().ends_with(".exe") {
+                    exe = lower(&newest_version(&raw));
+                }
+            }
+        }
+    }
+    let x = App { id, launch: full, exe, name: name.to_string(), pinned: true, ..Default::default() };
     let pinned_end = list().iter().rposition(|a| a.finder || a.pinned).map(|i| i + 1).unwrap_or(0);
-    list().insert(pinned_end, x);
+    let pos = if at < 1 || at as usize > pinned_end { pinned_end } else { at as usize };
+    list().insert(pos, x);
     save();
     true
 }
@@ -2093,4 +2387,48 @@ pub fn show_in_finder(a: &App) {
         target = a.launch.clone();
     }
     shell::abrir(Some("open"), &s().finder_exe.clone(), &format!("\"{target}\""), "", SW_SHOWNORMAL);
+}
+
+#[cfg(test)]
+mod dock_match_tests {
+    use super::*;
+
+    #[test]
+    fn electron_apps_are_single_app_exes_while_browsers_are_not() {
+        assert!(exe_de_um_app(r"c:\users\u\appdata\local\discord\app-1.0.9270\discord.exe"));
+        assert!(exe_de_um_app(r"c:\users\u\appdata\local\google\gemini\app-1.24.1\gemini.exe"));
+        assert!(exe_de_um_app(r"c:\program files\windhawk\ui\vscodium.exe"));
+        assert!(!exe_de_um_app(r"c:\program files\google\chrome\application\chrome.exe"));
+        assert!(!exe_de_um_app(r"c:\program files\google\chrome\application\chrome_proxy.exe"));
+        assert!(!exe_de_um_app(r"c:\program files (x86)\microsoft\edge\application\msedge_proxy.exe"));
+        assert!(!exe_de_um_app(r"c:\windows\system32\applicationframehost.exe"));
+    }
+
+    #[test]
+    fn same_app_exe_matches_stubs_and_versions_without_false_positives() {
+        assert!(same_app_exe(
+            r"c:\users\u\appdata\local\discord\discord.exe",
+            r"c:\users\u\appdata\local\discord\app-1.0.9270\discord.exe"
+        ));
+        assert!(same_app_exe(
+            r"c:\users\u\appdata\local\discord\app-1.0.9271\discord.exe",
+            r"c:\users\u\appdata\local\discord\app-1.0.9270\discord.exe"
+        ));
+        assert!(same_app_exe(
+            r"c:\users\u\appdata\local\discord\update.exe",
+            r"c:\users\u\appdata\local\discord\app-1.0.9270\discord.exe"
+        ));
+        assert!(same_app_exe(
+            r"c:\users\u\appdata\local\google\gemini\gemini.exe",
+            r"c:\users\u\appdata\local\google\gemini\app-1.24.1\gemini.exe"
+        ));
+        assert!(!same_app_exe(
+            r"c:\program files\microsoft office\root\office16\winword.exe",
+            r"c:\program files\microsoft office\root\office16\excel.exe"
+        ));
+        assert!(!same_app_exe(
+            r"c:\program files\google\chrome\application\chrome.exe",
+            r"c:\program files\google\chrome\application\130.0.0.0\chrome.exe"
+        ));
+    }
 }

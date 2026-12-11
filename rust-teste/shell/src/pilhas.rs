@@ -41,6 +41,13 @@ const FAN_MAX: usize = 10;
 const FAN_LEFT: f32 = 390.0;
 /// a pasta muda com o leque aberto (download terminando, arquivo apagado): relê a cada segundo
 const TIMER_PASTA: usize = 7;
+/// enquanto aberta: um clique fora ou outra janela na frente fecha a pilha, como no Mac. O WM_ACTIVATE sozinho não
+/// basta: quando o Windows recusa o foco à pilha, ela nunca fica ativa e por isso nunca recebe o "perdeu o foco"
+const TIMER_FORA: usize = 8;
+/// a janela da frente logo depois de abrir (a pilha, ou o app que o Windows deixou na frente)
+static FRENTE_AO_ABRIR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// botão do mouse apertado na última olhada (para contar só o clique novo)
+static BOTAO_ANTES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// arquivos de download ainda em andamento: some quando terminam e o nome definitivo aparece
 const PARCIAIS: [&str; 7] = [".crdownload", ".part", ".partial", ".download", ".opdownload", ".tmp", ".!ut"];
 const FAN_ITEM: f32 = 56.0;
@@ -211,7 +218,7 @@ fn tfs() -> &'static [IDWriteTextFormat; 4] {
         let label = ui::format(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         unsafe {
             let _ = label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = label.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(&label, DWRITE_WORD_WRAPPING_NO_WRAP);
             let dots = ui::dw().CreateEllipsisTrimmingSign(&label).ok();
             let _ = label.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
         }
@@ -219,7 +226,7 @@ fn tfs() -> &'static [IDWriteTextFormat; 4] {
             let _ = title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = name.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             // a célula só tem uma linha: quebrar mostrava só as primeiras palavras ("Outro nome"); agora com "…"
-            let _ = name.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = comum::cjk::quebrar(&name, DWRITE_WORD_WRAPPING_NO_WRAP);
             let dots = ui::dw().CreateEllipsisTrimmingSign(&name).ok();
             let _ = name.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, dots.as_ref());
         }
@@ -247,6 +254,7 @@ fn hide_now() {
     ui::frame_clock(st.wnd, WM_PL_FRAME, false);
     unsafe {
         let _ = KillTimer(st.wnd, TIMER_PASTA);
+        let _ = KillTimer(st.wnd, TIMER_FORA);
         let _ = ShowWindow(st.wnd, SW_HIDE);
         let _ = ShowWindow(st.back, SW_HIDE);
     }
@@ -548,9 +556,7 @@ unsafe fn paint_fan_on(dc: &ID2D1DeviceContext) {
             br.SetColor(&if dark { col(0.30, 0.30, 0.32, 0.95) } else { col(0.96, 0.96, 0.97, 0.98) });
             dc.FillEllipse(&ell(c, 17.0, 17.0), &br);
             br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.9) } else { col(0.0, 0.0, 0.0, 0.75) });
-            dc.DrawLine(pt(c.x - 5.0, c.y + 5.0), pt(c.x + 5.0, c.y - 5.0), &br, 2.0, None);
-            dc.DrawLine(pt(c.x - 2.0, c.y - 5.0), pt(c.x + 5.0, c.y - 5.0), &br, 2.0, None);
-            dc.DrawLine(pt(c.x + 5.0, c.y - 5.0), pt(c.x + 5.0, c.y + 2.0), &br, 2.0, None);
+            draw_strokes(dc, &br, &[(pt(c.x - 5.0, c.y + 5.0), pt(c.x + 5.0, c.y - 5.0)), (pt(c.x - 2.0, c.y - 5.0), pt(c.x + 5.0, c.y - 5.0)), (pt(c.x + 5.0, c.y - 5.0), pt(c.x + 5.0, c.y + 2.0))], 2.0, None);
             tr("Abrir no Finder")
         } else {
             let f = &mut files[i];
@@ -634,6 +640,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             rele_pasta();
             LRESULT(0)
         }
+        WM_TIMER if w_.0 == TIMER_FORA => {
+            if fora_fecha() {
+                hide(false);
+            }
+            LRESULT(0)
+        }
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => match ctxmenu::forward_owner_msg(m, w_, l) {
             Some(r) => r,
             None => DefWindowProcW(h, m, w_, l),
@@ -710,8 +722,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 let st = s();
                 let to = if l.0 != 0 { HWND(l.0 as *mut _) } else { GetForegroundWindow() };
                 let clicou = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
-                if st.open && !st.closing && !to.0.is_null() && crate::apps::is_shell_window(to) && !clicou && anim::now() - st.open_at < 700.0 {
-                    log!("pilha: o foco foi para outra janela do Shell logo depois de abrir; pegando de volta");
+                // o mesmo com o app que estava na frente antes do clique no Dock (clicar num app e logo na pasta
+                // Downloads): o Windows devolvia o foco a ele e a pilha abria e fechava sozinha
+                if st.open && !st.closing && !clicou && anim::now() - st.open_at < 700.0 {
+                    log!("pilha: o foco foi para outra janela ({}) logo depois de abrir; pegando de volta", if to.0.is_null() { String::new() } else { shell::class_name(to) });
                     let _ = PostMessageW(h, WM_PL_REFOCO, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
@@ -1120,11 +1134,49 @@ fn show_stack(anchor: POINT, apps_: bool) {
         let _ = ShowWindow(st.wnd, SW_SHOW);
     }
     pega_foco();
+    unsafe {
+        FRENTE_AO_ABRIR.store(GetForegroundWindow().0 as isize, Ordering::Relaxed);
+        BOTAO_ANTES.store(GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0, Ordering::Relaxed);
+        let _ = SetTimer(st.wnd, TIMER_FORA, 50, None);
+    }
     ui::frame_clock(st.wnd, WM_PL_FRAME, true);
     if !st.apps {
         unsafe {
             let _ = SetTimer(st.wnd, TIMER_PASTA, 1000, None);
         }
+    }
+}
+/// a pilha deve fechar? Um clique novo fora dela e fora do Dock (o clique no ícone do Dock já abre e fecha), ou outra
+/// janela que não é nossa veio para a frente depois de abrir. Os primeiros 300 ms não contam (o próprio clique de abrir)
+fn fora_fecha() -> bool {
+    let st = s();
+    if !st.open || st.closing || anim::now() - st.open_at < 300.0 {
+        return false;
+    }
+    unsafe {
+        let botao = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0;
+        let novo = botao && !BOTAO_ANTES.swap(botao, Ordering::Relaxed);
+        if !botao {
+            BOTAO_ANTES.store(false, Ordering::Relaxed);
+        }
+        let nossa = |w: HWND| {
+            if w.0.is_null() {
+                return true;
+            }
+            let r = GetAncestor(w, GA_ROOT);
+            let r = if r.0.is_null() { w } else { r };
+            let c = shell::class_name(r);
+            r == st.wnd || r == st.back || c == "ShellDock" || c == "ShellDockFundo" || c == "#32768"
+        };
+        if novo {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            if !nossa(WindowFromPoint(p)) {
+                return true;
+            }
+        }
+        let fg = GetForegroundWindow();
+        !fg.0.is_null() && fg.0 as isize != FRENTE_AO_ABRIR.load(Ordering::Relaxed) && !nossa(fg)
     }
 }
 fn pega_foco() {

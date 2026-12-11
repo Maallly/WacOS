@@ -5,6 +5,7 @@
 use std::f64::consts::PI;
 
 use comum::app2d::{self, *};
+use comum::cidades::CIDADES as CITIES;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -27,42 +28,6 @@ const MAPA_LAT_BAIXO: f64 = -85.957;
 const WM_FIELDLOST: u32 = WM_APP + 77;
 const WM_CITYFOUND: u32 = WM_APP + 8;
 
-const CITIES: [(&str, &str); 34] = [
-    ("São Paulo", "E. South America Standard Time"),
-    ("Rio de Janeiro", "E. South America Standard Time"),
-    ("Manaus", "SA Western Standard Time"),
-    ("Fortaleza", "SA Eastern Standard Time"),
-    ("Lisboa", "GMT Standard Time"),
-    ("Londres", "GMT Standard Time"),
-    ("Paris", "Romance Standard Time"),
-    ("Berlim", "W. Europe Standard Time"),
-    ("Madri", "Romance Standard Time"),
-    ("Roma", "W. Europe Standard Time"),
-    ("Atenas", "GTB Standard Time"),
-    ("Istambul", "Turkey Standard Time"),
-    ("Moscou", "Russian Standard Time"),
-    ("Dubai", "Arabian Standard Time"),
-    ("Mumbai", "India Standard Time"),
-    ("Singapura", "Singapore Standard Time"),
-    ("Pequim", "China Standard Time"),
-    ("Tóquio", "Tokyo Standard Time"),
-    ("Seul", "Korea Standard Time"),
-    ("Sydney", "AUS Eastern Standard Time"),
-    ("Auckland", "New Zealand Standard Time"),
-    ("Honolulu", "Hawaiian Standard Time"),
-    ("Los Angeles", "Pacific Standard Time"),
-    ("Denver", "Mountain Standard Time"),
-    ("Chicago", "Central Standard Time"),
-    ("Nova York", "Eastern Standard Time"),
-    ("Cidade do México", "Central Standard Time (Mexico)"),
-    ("Bogotá", "SA Pacific Standard Time"),
-    ("Buenos Aires", "Argentina Standard Time"),
-    ("Santiago", "Pacific SA Standard Time"),
-    ("Joanesburgo", "South Africa Standard Time"),
-    ("Cairo", "Egypt Standard Time"),
-    ("Nairóbi", "E. Africa Standard Time"),
-    ("UTC", "UTC"),
-];
 const COORDS: [(f64, f64); 34] = [
     (-23.55, -46.63), (-22.91, -43.17), (-3.12, -60.02), (-3.73, -38.53), (38.72, -9.14), (51.51, -0.13), (48.86, 2.35),
     (52.52, 13.40), (40.42, -3.70), (41.90, 12.50), (37.98, 23.73), (41.01, 28.98), (55.76, 37.62), (25.20, 55.27), (19.08, 72.88),
@@ -226,6 +191,20 @@ fn save() {
         out.push(format!("A\t{}\t{}\t{}\t{}\t{}\t{}", x.id, x.hh, x.mm, if x.on { 1 } else { 0 }, esc(&x.label), x.days));
     }
     write_lines(&a.file, &out);
+}
+/// o widget Relógio Mundial da mesa mostra as 4 primeiras cidades daqui (relogioCidades=Nome|fuso;...)
+fn grava_widget() {
+    let v: Vec<String> = a()
+        .world
+        .iter()
+        .take(4)
+        .map(|&i| {
+            // as da lista vão em português: o widget traduz
+            let nome = if i >= CUSTOM0 { city_name(i).replace(['|', ';', '\r', '\n'], " ") } else { CITIES[i as usize].0.to_string() };
+            format!("{nome}|{}", city_tz(i))
+        })
+        .collect();
+    set_app_setting("relogioCidades", &v.join(";"));
 }
 fn load() {
     let a = a();
@@ -492,13 +471,9 @@ fn paint_world_golden(sz: D2D_SIZE_F, dark: bool) {
                     pop_clip();
                     let (ax, ay0, ay1) = (x + iw / 2.0, yy - 4.5, yy - 1.0);
                     if up {
-                        r.DrawLine(pt(ax, ay1), pt(ax, ay0), br(), 1.0, None);
-                        r.DrawLine(pt(ax - 1.8, ay0 + 1.8), pt(ax, ay0), br(), 1.0, None);
-                        r.DrawLine(pt(ax + 1.8, ay0 + 1.8), pt(ax, ay0), br(), 1.0, None);
+                        draw_strokes(r, br(), &[(pt(ax, ay1), pt(ax, ay0)), (pt(ax - 1.8, ay0 + 1.8), pt(ax, ay0)), (pt(ax + 1.8, ay0 + 1.8), pt(ax, ay0))], 1.0, None);
                     } else {
-                        r.DrawLine(pt(ax, ay0), pt(ax, ay1), br(), 1.0, None);
-                        r.DrawLine(pt(ax - 1.8, ay1 - 1.8), pt(ax, ay1), br(), 1.0, None);
-                        r.DrawLine(pt(ax + 1.8, ay1 - 1.8), pt(ax, ay1), br(), 1.0, None);
+                        draw_strokes(r, br(), &[(pt(ax, ay0), pt(ax, ay1)), (pt(ax - 1.8, ay1 - 1.8), pt(ax, ay1)), (pt(ax + 1.8, ay1 - 1.8), pt(ax, ay1))], 1.0, None);
                     }
                 };
                 sun(sx, true);
@@ -827,6 +802,7 @@ fn city_found(c: Box<Custom>) {
             a.world.push(id);
         }
         save();
+        grava_widget();
     }
     invalidate();
 }
@@ -853,6 +829,7 @@ fn add_city(scr: POINT) {
         if c > 0 && (c as usize) <= CITIES.len() && !a().world.contains(&(c - 1)) {
             a().world.push(c - 1);
             save();
+            grava_widget();
         }
     }
 }
@@ -1026,6 +1003,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                     if TrackPopupMenu(mm, TPM_RETURNCMD | TPM_RIGHTBUTTON, scr.x, scr.y, 0, h, None).0 == 1 {
                                         a.world.remove(ht.arg as usize);
                                         save();
+                                        grava_widget();
                                     }
                                     let _ = DestroyMenu(mm);
                                 }
@@ -1179,7 +1157,7 @@ fn main() {
         f(12.0, DWRITE_FONT_WEIGHT_NORMAL, L, None),     // CARDSUBL
     ];
     set_bar_wanted(52.0);
-    let aq = semaforo::aqua();
+    let aq = comum::tema::vidro(); // Tahoe e Golden Gate: o desenho novo (barra unificada)
     let Some(h) = create_main("RelogioJanela", &tr("Relógio"), proc_, if aq { 1046 } else { 720 }, if aq { 768 } else { 640 }) else { std::process::exit(1) };
     if bar() > 0.0 {
         a().tb = 52.0;

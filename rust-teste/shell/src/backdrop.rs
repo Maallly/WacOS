@@ -49,10 +49,12 @@ pub struct Style {
     pub tint_k: f32,
     /// vidro_real: Liquid Glass com refração de verdade (backdrop_rg.rs)
     pub real: bool,
+    /// vidro_gpu (com o vidro real): o vidro desenhado pelo shader do Direct3D 11 (backdrop_gpu.rs)
+    pub gpu: bool,
 }
 impl Default for Style {
     fn default() -> Self {
-        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false }
+        Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false }
     }
 }
 /// peça de vidro (px, nas coordenadas da janela); goo: a cápsula `cap` unida aos círculos `circ` (o Spotlight)
@@ -65,8 +67,11 @@ pub struct Piece {
     pub cap_r: f32,
     pub circ: Vec<D2D1_ELLIPSE>,
     pub broken: u32,
+    /// opacidade mínima da tinta, acima do ajuste de transparência (alertas e painéis de diálogo: no Mac o material
+    /// deles apaga o que está atrás; com a transparência no mínimo eles ficavam quase invisíveis). 0 = só o ajuste
+    pub piso: f32,
 }
-static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false });
+static STYLE: Global<Style> = Global::new(Style { liquid: false, golden: false, leopard: false, tinted: false, refraction: 0.6, reduce: false, tint_k: 0.5, real: false, gpu: false });
 /// a opacidade da tinta dos menus de contexto conforme Ajustes > Transparência e Efeitos (backdrop.cpp, mg.alpha)
 fn menu_alpha(a: f32) -> f32 {
     let st = *STYLE.get();
@@ -142,13 +147,16 @@ impl IGraphicsEffectD2D1Interop_Impl for Fx_Impl {
         Ok(1)
     }
 }
-fn blur_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
+fn blur_fx_sigma(src: IGraphicsEffectSource, sigma: f32) -> Result<IGraphicsEffect> {
     let props = vec![
-        (D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, PropertyValue::CreateSingle(FROST)?),
+        (D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, PropertyValue::CreateSingle(sigma)?),
         (D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?),
         (D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?),
     ];
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("fosco")), id: CLSID_D2D1GaussianBlur, src, props }.into())
+}
+fn blur_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
+    blur_fx_sigma(src, FROST)
 }
 fn sat_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
     let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(VIBRANCE)?)];
@@ -178,6 +186,9 @@ struct Entry {
     has_set: bool,
     pieces: Vec<Piece>,
     pecas_fosco: Vec<SpriteVisual>,
+    /// vidro pela GPU: lentes extras (retângulo arredondado, px da janela) desenhadas por cima da peça principal; o
+    /// Dock põe uma atrás de cada ícone no estilo Transparente/Tingido (set_lentes)
+    lentes: Vec<(RectF, f32)>,
     piece_tint: Cor,
     piece_frost: f32,
     content: Option<SpriteVisual>,
@@ -345,7 +356,7 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
         kids.InsertAbove(&v, &below)?;
         e.pecas_fosco.push(v);
     }
-    let pt_ = adjust_tint(e.piece_tint);
+    let pt0 = adjust_tint(e.piece_tint);
     for (i, v) in e.pecas_fosco.iter().enumerate() {
         let k = i / 2;
         if k >= e.pieces.len() {
@@ -353,6 +364,7 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
             continue;
         }
         let pc = &e.pieces[k];
+        let pt_ = Cor { a: pt0.a.max(pc.piso.min(1.0)), ..pt0 };
         let (pw, ph) = (pc.r.right - pc.r.left, pc.r.bottom - pc.r.top);
         v.SetOffset(Vector3 { X: pc.r.left, Y: pc.r.top, Z: 0.0 })?;
         v.SetSize(v2(pw, ph))?;
@@ -379,7 +391,12 @@ fn apply(e: &mut Entry) -> Result<()> {
     let dark = ui::dark();
     e.geo.SetSize(v2(w, hgt))?;
     e.geo.SetCornerRadius(v2(radius, radius))?;
-    let t = adjust_tint(e.tint_in);
+    let mut t = adjust_tint(e.tint_in);
+    // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava um
+    // véu leitoso (medido contra um print do macOS 26 no mesmo papel). Fica só um resto dela
+    if s.gpu && s.real && !dark && !s.tinted && rg::active() {
+        t.a *= rg::gpu::tinta_claro();
+    }
     e.tint_brush.SetColor(ucol(t.r, t.g, t.b, t.a))?;
     let liq = s.liquid && !s.reduce;
     pecas_sem_real(e, false)?;
@@ -412,7 +429,8 @@ fn apply(e: &mut Entry) -> Result<()> {
             let p = e.pieces[0].clone();
             if p.r.left <= 1.0 && p.r.top <= 1.0 && p.r.right >= e.w - 1.0 && p.r.bottom >= e.h - 1.0 {
                 e.geo.SetCornerRadius(v2(p.radius, p.radius))?;
-                let pt_ = adjust_tint(e.piece_tint);
+                let mut pt_ = adjust_tint(e.piece_tint);
+                pt_.a = pt_.a.max(p.piso.min(1.0));
                 e.tint_brush.SetColor(ucol(pt_.r, pt_.g, pt_.b, pt_.a))?;
             } else {
                 pecas_sem_real(e, true)?;
@@ -427,7 +445,8 @@ fn apply(e: &mut Entry) -> Result<()> {
     let band = ((radius.max(8.0 * px) * 0.95).min(w.min(hgt) * 0.24)).min(22.0 * px);
     let k = s.refraction.clamp(0.0, 1.0);
     // contorno e reflexo: montados só quando o estilo, o tema ou a faixa mudam
-    let key = format!("{}{}{}{:.2}{:.2}{:.2}", dark as i32, (!s.tinted) as i32, s.real as i32, k, (band * 2.0).round() / 2.0, px);
+    let fio = comum::vidro::contorno(); // vidro_contorno (GitHub #3): a força do aro
+    let key = format!("{}{}{}{:.2}{:.2}{:.2}{:.2}", dark as i32, (!s.tinted) as i32, s.real as i32, k, (band * 2.0).round() / 2.0, px, fio);
     if e.rim_key != key {
         e.rim_key = key;
         if let Some(sb) = &e.sheen_brush {
@@ -461,7 +480,7 @@ fn apply(e: &mut Entry) -> Result<()> {
             } else {
                 0.10
             };
-            add(0.5 * px, px, &comp.CreateColorBrushWithColor(ucol(0.0, 0.0, 0.0, escura))?.cast()?)?;
+            add(0.5 * px, px, &comp.CreateColorBrushWithColor(ucol(0.0, 0.0, 0.0, (escura * fio).min(1.0)))?.cast()?)?;
             // fio de luz: um pouco mais claro em cima e embaixo, quase some dos lados (borda do Dock do Tahoe)
             let spec = comp.CreateLinearGradientBrush()?;
             spec.SetStartPoint(v2(0.0, 0.0))?;
@@ -472,6 +491,7 @@ fn apply(e: &mut Entry) -> Result<()> {
                 hi *= 0.3;
                 lo *= 0.3;
             }
+            (hi, lo) = ((hi * fio).min(1.0), (lo * fio).min(1.0));
             add_stop(&comp, &spec, 0.00, ucol(1.0, 1.0, 1.0, hi))?;
             add_stop(&comp, &spec, 0.35, ucol(1.0, 1.0, 1.0, lo))?;
             add_stop(&comp, &spec, 0.65, ucol(1.0, 1.0, 1.0, lo))?;
@@ -487,6 +507,11 @@ fn apply(e: &mut Entry) -> Result<()> {
         g.SetSize(v2((w - 2.0 * inset).max(0.0), (hgt - 2.0 * inset).max(0.0)))?;
         let r = (radius - inset).max(0.0);
         g.SetCornerRadius(v2(r, r))?;
+    }
+    // vidro pela GPU: o shader desenha o fio de luz da Apple (1 px, luz no alto à esquerda e embaixo à direita); o
+    // contorno da Composição por cima virava uma moldura cinza de 2-3 px com uma linha escura por fora
+    if let Some(x) = &e.rim {
+        x.SetIsVisible(!(e.real && rg::gpu::ligado()))?;
     }
     Ok(())
 }
@@ -526,6 +551,7 @@ pub fn reload() {
     s.refraction = set("liquid_refracao", "0.6").parse::<f32>().unwrap_or(0.6).clamp(0.0, 1.0);
     s.reduce = set("reduzir_transparencia", "0") == "1";
     s.tint_k = set("vidro_tinta", "0.5").parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+    comum::vidro::set_contorno(&set("vidro_contorno", "100")); // o aro do Liquid Glass (GitHub #3); os apply abaixo refazem
     let pedido = s.liquid && !s.reduce && set("vidro_real", "1") == "1";
     s.real = pedido && !rg::sem_captura(); // aparece nas gravações (montado pelas janelas)
     // modo jogo: o vidro real remontava o fundo a cada quadro do jogo atrás das peças; fica o vidro comum
@@ -533,6 +559,10 @@ pub fn reload() {
         s.real = false;
     }
     rg::set_sem_ritmo(set("vidro_ritmo", "1") == "0");
+    s.gpu = s.real && set("vidro_gpu", "0") == "1";
+    if s.gpu && !STYLE.get().gpu {
+        rg::gpu::reiniciar(); // religado nos Ajustes: tenta o shader de novo mesmo se falhou antes
+    }
     {
         // issues #138 e #140: com "Efeitos de transparência" do Windows desligado, o desfoque do DWM (HostBackdropBrush)
         // vira uma cor sólida: o fosco do Dock, da barra, das notificações e dos painéis fica sólido, e parecia defeito
@@ -592,7 +622,7 @@ pub fn reload() {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
     }
-    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, st().entries.len());
+    log!("vidro: liquid={} estilo={} refração={:.2} reduzir={} tinta={:.2} real={} gpu={} ({} janelas)", s.liquid as i32, if s.tinted { "tingido" } else { "nítido" }, s.refraction, s.reduce as i32, s.tint_k, s.real as i32, s.gpu as i32, st().entries.len());
 }
 /// opacidade da tinta conforme os ajustes
 pub fn adjust_alpha(mut a: f32) -> f32 {
@@ -680,6 +710,7 @@ pub fn attach(h: HWND) -> bool {
             has_set: false,
             pieces: Vec::new(),
             pecas_fosco: Vec::new(),
+            lentes: Vec::new(),
             piece_tint: col(0.0, 0.0, 0.0, 0.0),
             piece_frost: 0.0,
             content: None,
@@ -886,6 +917,23 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.piece_frost = min_frost;
     let _ = apply(e);
 }
+/// o vidro pela GPU (shader do Direct3D 11) está desenhando agora (ligado e sem falha)
+pub fn vidro_gpu() -> bool {
+    rg::gpu::ligado()
+}
+/// lentes de vidro por cima da peça da janela (só com o vidro pela GPU: sem ele a lista fica guardada e não aparece).
+/// O Dock chama a cada quadro com os ícones de vidro; redesenha só se mudou
+pub fn set_lentes(h: HWND, lentes: &[(RectF, f32)]) {
+    let Some(e) = entry(h) else { return };
+    let igual = e.lentes.len() == lentes.len() && e.lentes.iter().zip(lentes).all(|(a, b)| a.0.left == b.0.left && a.0.top == b.0.top && a.0.right == b.0.right && a.0.bottom == b.0.bottom && a.1 == b.1);
+    if igual {
+        return;
+    }
+    e.lentes = lentes.to_vec();
+    if e.real && e.has_set && rg::gpu::ligado() {
+        rg::redraw(e);
+    }
+}
 /// avisa (PostMessage(to, msg)) quando o que foi desenhado no vidro já chegou à tela (commit do compositor)
 pub fn after_commit(to: HWND, msg: u32) {
     if let Some(comp) = st().comp.clone() {
@@ -943,8 +991,19 @@ pub unsafe fn foto_vidro(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: C
     }
     fill_tint(dc, r, radius, tint);
 }
+/// a foto de um painel com Piece::piso (alertas, Executar, Cores/Fontes): a tinta não desce abaixo da do painel, como
+/// ao vivo
+pub unsafe fn foto_vidro_piso(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor) {
+    PISO_FOTO.with(|p| p.set(tint.a));
+    foto_vidro(dc, r, radius, tint);
+    PISO_FOTO.with(|p| p.set(0.0));
+}
+thread_local! {
+    static PISO_FOTO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
 unsafe fn fill_tint(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor) {
-    let t = adjust_tint(tint);
+    let mut t = adjust_tint(tint);
+    t.a = t.a.max(PISO_FOTO.with(|p| p.get()));
     if let Ok(b) = dc.CreateSolidColorBrush(&t, None) {
         dc.FillRoundedRectangle(&comum::rr(r, radius, radius), &b);
     }
@@ -965,6 +1024,22 @@ pub fn compositor() -> Option<Compositor> {
 /// um pincel novo com o fosco do Shell (desfoque + vibrância sobre o que está atrás)
 pub fn frost() -> Option<CompositionBrush> {
     make_frost().ok()
+}
+/// desfoque gaussiano suave sobre o fundo (véu da Central de Controle e da Central de Notificações)
+pub fn soft_blur(sigma: f32) -> Option<CompositionBrush> {
+    if current().reduce || SEM_TRANSP.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let comp = compositor()?;
+    let r = (|| -> Result<CompositionBrush> {
+        let src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("fundo"))?.cast()?;
+        let fx = blur_fx_sigma(src, sigma.max(1.0))?;
+        let fac = comp.CreateEffectFactory(&fx)?;
+        let b = fac.CreateBrush()?;
+        b.SetSourceParameter(&HSTRING::from("fundo"), &comp.CreateHostBackdropBrush()?)?;
+        b.cast()
+    })();
+    r.or_else(|_| comp.CreateHostBackdropBrush()?.cast()).ok()
 }
 
 include!("backdrop_rg.rs");

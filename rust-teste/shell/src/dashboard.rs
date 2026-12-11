@@ -102,9 +102,9 @@ fn f(size: f32, bold: bool, center: bool) -> IDWriteTextFormat {
     }
     let tf = ui::format_face("Lucida Sans Unicode", size, if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL });
     unsafe {
-        let _ = tf.SetTextAlignment(if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_TRAILING });
+        let _ = comum::cjk::alinhar(&tf, if center { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_TRAILING });
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     st.fonts.push((key, bold, center, tf.clone()));
     tf
@@ -488,11 +488,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     dc.DrawEllipse(&ell(pt(cx, cy), 16.5, 16.5), &br, 1.2, None);
     br.SetColor(&col(1.0, 1.0, 1.0, 0.95));
     if st.bar {
-        dc.DrawLine(pt(cx - 6.0, cy - 6.0), pt(cx + 6.0, cy + 6.0), &br, 3.0, None);
-        dc.DrawLine(pt(cx + 6.0, cy - 6.0), pt(cx - 6.0, cy + 6.0), &br, 3.0, None);
+        draw_strokes(dc, &br, &[(pt(cx - 6.0, cy - 6.0), pt(cx + 6.0, cy + 6.0)), (pt(cx + 6.0, cy - 6.0), pt(cx - 6.0, cy + 6.0))], 3.0, None);
     } else {
-        dc.DrawLine(pt(cx - 8.0, cy), pt(cx + 8.0, cy), &br, 3.0, None);
-        dc.DrawLine(pt(cx, cy - 8.0), pt(cx, cy + 8.0), &br, 3.0, None);
+        draw_strokes(dc, &br, &[(pt(cx - 8.0, cy), pt(cx + 8.0, cy)), (pt(cx, cy - 8.0), pt(cx, cy + 8.0))], 3.0, None);
     }
     dc.PopLayer();
 }

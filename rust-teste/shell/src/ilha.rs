@@ -58,6 +58,7 @@ const WM_IL_IA: u32 = WM_APP + 8;
 const WM_IL_PALAVRA: u32 = WM_APP + 9;
 const WM_IL_VOZ: u32 = WM_APP + 10;
 const WM_IL_IARESP: u32 = WM_APP + 11;
+const WM_IL_LETRA: u32 = WM_APP + 32;
 const TM_IA: usize = 15;
 const TM_IAFIM: usize = 16;
 const TM_IAMUSICA: usize = 17;
@@ -171,6 +172,8 @@ enum Mode {
     Peek,
     Open,
     Ia,
+    /// o Claude Code trabalhando (ajuste ilha_claude, ilha_claude_ui.rs)
+    Claude,
 }
 const TAB_HOME: usize = 0;
 const TAB_TIMER: usize = 1;
@@ -178,7 +181,8 @@ const TAB_CLIP: usize = 2;
 const TAB_SHELF: usize = 3;
 const TAB_STATS: usize = 4;
 const TAB_IA: usize = 5; // só com a IA ligada (ilha_ia)
-const TAB_N: usize = 6;
+const TAB_CLAUDE: usize = 6; // só com ilha_claude ligado (ilha_claude_ui.rs)
+const TAB_N: usize = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hud {
     Vol,
@@ -187,6 +191,7 @@ enum Hud {
     Copy,
     Shot,
     Bri,
+    Aviso,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Theme {
@@ -198,18 +203,26 @@ enum Theme {
 // medidas em pt
 const WMAX0: f32 = 470.0;
 const HMAX0: f32 = 210.0;
-/// o painel do assistente (a ilha aberta "grande", do tamanho do app do vídeo): desenhado em 660 x 400 pt e ampliado 1,35x
-const PANEL_Z: f32 = 1.35;
+/// o painel do assistente (a ilha aberta "médio" em 1,0x ou "grande" em 1,35x, sobre a base 660 x 400 pt)
+const PANEL_Z_MEDIO: f32 = 1.0;
+const PANEL_Z_GRANDE: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
 const PANEL_H0: f32 = 400.0;
-const PANEL_W: f32 = PANEL_W0 * PANEL_Z;
-const PANEL_H: f32 = PANEL_H0 * PANEL_Z + 6.0;
-/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha grande (ilha_tamanho), cresce para o painel
+fn panel_z() -> f32 {
+    if ia().panel_z > 0.0 { ia().panel_z } else { PANEL_Z_GRANDE }
+}
+fn panel_w() -> f32 {
+    PANEL_W0 * panel_z()
+}
+fn panel_h() -> f32 {
+    PANEL_H0 * panel_z() + 6.0
+}
+/// a janela: o maior tamanho (aberta) com folga para a mola e a sombra; com a ilha média/grande (ilha_tamanho), cresce para o painel
 fn wmax() -> f32 {
-    if ia().grande { WMAX0.max(PANEL_W + 38.0 + 40.0) } else { WMAX0 }
+    if ia().grande { WMAX0.max(panel_w() + 38.0 + 40.0) } else { WMAX0 }
 }
 fn hmax() -> f32 {
-    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + PANEL_H + 30.0) } else { HMAX0 }
+    if ia().grande { HMAX0.max(s().bar_pt + 40.0 + panel_h() + 30.0) } else { HMAX0 }
 }
 const PILL_H: f32 = 22.0;
 const OPEN_W: f32 = 300.0;
@@ -263,6 +276,9 @@ struct Media {
     playing: bool,
     shuffle: bool,
     can_shuffle: bool,
+    /// o modo de repetir do GSMTC (MediaPlaybackAutoRepeatMode: 0 nenhum, 1 a faixa, 2 a lista) e se o app deixa trocar
+    repeat: i32,
+    can_repeat: bool,
     title: String,
     artist: String,
     aumid: String,
@@ -285,6 +301,9 @@ enum HitId {
     Play,
     Next,
     Shuf,
+    /// o aleatório e o repetir de verdade (GSMTC), só quando o app deixa trocar (pedido de vanerd no Discord)
+    Embaralha,
+    Repete,
     Out,
     Seek,
     Art,
@@ -397,6 +416,7 @@ struct Fonts {
     icon_s: IDWriteTextFormat,
     icon_l: IDWriteTextFormat,
     sub_c: IDWriteTextFormat, // #342: a letra centrada, no mesmo tipo e tamanho do resto do painel
+    letra: IDWriteTextFormat,
 }
 struct S {
     wnd: HWND,
@@ -405,21 +425,23 @@ struct S {
     botao_em: POINT,
     full_checado: u64,
     full_pendente: bool,
+    /// 0 no lugar, 1 acima do topo da tela: sai e volta assim quando um vídeo entra e sai da tela cheia
+    sobe: Spr,
     s: ui::GpuSurface,
     on: bool,
     letra_on: bool,
-    letra_t: String,
-    letra_a: String,
     notes_on: bool,
     vol_on: bool,
     hover_open: bool,
     copy_on: bool,
     copy_files: bool,
     shot_clip: bool,
+    aviso_txt: String,
     copy_at: u32,
     style: Style,
     bar_pt: f32,
     full: bool,
+    overview: bool,
     shown: bool,
     mode: Mode,
     prev: Mode,
@@ -431,6 +453,8 @@ struct S {
     rt: Spr,
     rb: Spr,
     a: Spr,
+    /// com o fundo de vidro (ilha_vidro=1): 0 = corpo preto (fechada, música, avisos), 1 = Liquid Glass (aberta)
+    vid: Spr,
     running: bool,
     rgn: RECT,
     /// tamanho do buffer no último quadro apresentado (mudou: apresenta inteiro)
@@ -479,6 +503,8 @@ struct S {
     st: Stats,
     last_idle: u64,
     last_kern: u64,
+    /// a última amostra do Sistema (anim::now)
+    stats_at: f64,
     last_user: u64,
     last_net_at: f64,
     net_last: HashMap<u32, (u32, u32)>,
@@ -494,6 +520,9 @@ struct S {
     ola_tentativas: i32,
     /// modo foto: onde a janela estaria (px)
     foto: Option<(f32, f32)>,
+    /// o Claude na Ilha: o ajuste e o último estado lido (ilha_claude_ui.rs)
+    claude_on: bool,
+    cl: crate::ilha_claude::Estado,
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
@@ -504,21 +533,22 @@ fn s() -> &'static mut S {
         botao_em: POINT::default(),
         full_checado: 0,
         full_pendente: false,
+        sobe: Spr::default(),
         s: ui::GpuSurface::default(),
         on: false,
         letra_on: false,
-        letra_t: String::new(),
-        letra_a: String::new(),
         notes_on: true,
         vol_on: true,
         hover_open: true,
         copy_on: true,
         copy_files: false,
         shot_clip: false,
+        aviso_txt: String::new(),
         copy_at: 0,
         style: Style::Notch,
         bar_pt: 24.0,
         full: false,
+        overview: false,
         shown: false,
         mode: Mode::Hidden,
         prev: Mode::Hidden,
@@ -530,6 +560,7 @@ fn s() -> &'static mut S {
         rt: Spr::default(),
         rb: Spr::default(),
         a: Spr::default(),
+        vid: Spr::default(),
         running: false,
         rgn: RECT::default(),
         ultimo_w: 0,
@@ -577,6 +608,7 @@ fn s() -> &'static mut S {
         st: Stats::default(),
         last_idle: 0,
         last_kern: 0,
+        stats_at: 0.0,
         last_user: 0,
         last_net_at: 0.0,
         net_last: HashMap::new(),
@@ -591,6 +623,8 @@ fn s() -> &'static mut S {
         theme: Theme::Sequoia,
         ola_tentativas: 0,
         foto: None,
+        claude_on: false,
+        cl: Default::default(),
     })
 }
 static WND: AtomicIsize = AtomicIsize::new(0);
@@ -706,6 +740,8 @@ fn priv_efetivo(reg: i32) -> i32 {
 /// TM_PRIVSEM: com o filtro ligado e o WacOS usando o microfone, relê a cada meio segundo (o comando começa e acaba sem
 /// mexer no registro, porque o microfone continua aberto pela escuta do nome)
 const TM_PRIVSEM: usize = 148;
+/// a saída animada para um vídeo em tela cheia passou do tempo (o relógio de quadros parou): some de vez
+const TM_SOME: usize = 149;
 
 // ================= mídia (thread própria, por eventos)
 struct MediaShared {
@@ -719,6 +755,8 @@ struct MediaShared {
 static MMX: Mutex<Option<MediaShared>> = Mutex::new(None);
 static MCV: Condvar = Condvar::new();
 static M_THREAD: AtomicBool = AtomicBool::new(false);
+/// já há um WM_IL_MEDIA esperando na fila da ilha (GitHub #197)
+static MEDIA_NA_FILA: AtomicBool = AtomicBool::new(false);
 fn with_m<R>(f: impl FnOnce(&mut MediaShared) -> R) -> R {
     let mut g = MMX.lock().unwrap();
     f(g.get_or_insert_with(|| MediaShared { md: Media::default(), wake: false, rebind: false, cmds: Vec::new(), art_hash: 0 }))
@@ -861,16 +899,35 @@ fn capa_da_internet(titulo: &str, artista: &str) -> Option<(u32, u32, Vec<u8>)> 
     let url = j[a..z].replace("100x100bb", "600x600bb");
     decode_bytes(&http_get(&url)?)
 }
+/// GitHub #197: espera um pedido WinRT da mídia no máximo `ms`. O .get() esperava para sempre por um app que não
+/// responde (a thread da mídia parava e a ilha ficava presa no estado antigo); passado o prazo, o pedido é cancelado
+fn espera<T: RuntimeType + 'static>(op: Result<comum::windows::Foundation::IAsyncOperation<T>>, ms: u64) -> Result<T> {
+    use comum::windows::Foundation::AsyncStatus;
+    let op = op?;
+    let t0 = unsafe { GetTickCount64() };
+    while op.Status()? == AsyncStatus::Started {
+        if unsafe { GetTickCount64() } - t0 >= ms {
+            let _ = op.Cancel();
+            return Err(Error::from(E_ABORT));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    op.GetResults()
+}
 fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32, f64)>, last_key: &mut String, ret: &mut Retentar) -> Result<()> {
     let start_now = with_m(|m| m.md.start);
     for (c, v) in cmds {
-        let _ = match c {
-            1 => ses.TryTogglePlayPauseAsync().and_then(|a| a.get()),
-            2 => ses.TrySkipNextAsync().and_then(|a| a.get()),
-            3 => ses.TrySkipPreviousAsync().and_then(|a| a.get()),
-            4 => ses.TryChangeShuffleActiveAsync(v != 0.0).and_then(|a| a.get()),
-            _ => ses.TryChangePlaybackPositionAsync(((v + start_now) * 1e7) as i64).and_then(|a| a.get()),
+        let r = match c {
+            1 => espera(ses.TryTogglePlayPauseAsync(), 1500),
+            2 => espera(ses.TrySkipNextAsync(), 1500),
+            3 => espera(ses.TrySkipPreviousAsync(), 1500),
+            4 => espera(ses.TryChangeShuffleActiveAsync(v != 0.0), 1500),
+            6 => espera(ses.TryChangeAutoRepeatModeAsync(comum::windows::Media::MediaPlaybackAutoRepeatMode(v as i32)), 1500),
+            _ => espera(ses.TryChangePlaybackPositionAsync(((v + start_now) * 1e7) as i64), 1500),
         };
+        if let Err(e) = r {
+            log!("ilha: o app de mídia não atendeu o comando {c} ({})", e.message());
+        }
     }
     use GlobalSystemMediaTransportControlsSessionPlaybackStatus as PS;
     let pi = ses.GetPlaybackInfo()?;
@@ -878,12 +935,16 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let mut out = Media { has: st == PS::Playing || st == PS::Paused, playing: st == PS::Playing, ..Default::default() };
     if let Ok(c) = pi.Controls() {
         out.can_shuffle = c.IsShuffleEnabled().unwrap_or(false);
+        out.can_repeat = c.IsRepeatEnabled().unwrap_or(false);
+    }
+    if let Ok(rp) = pi.AutoRepeatMode() {
+        out.repeat = rp.Value().map(|m| m.0).unwrap_or(0);
     }
     if let Ok(sh) = pi.IsShuffleActive() {
         out.shuffle = sh.Value().unwrap_or(false);
     }
     out.aumid = ses.SourceAppUserModelId()?.to_string();
-    let p = ses.TryGetMediaPropertiesAsync()?.get()?;
+    let p = espera(ses.TryGetMediaPropertiesAsync(), 3000)?;
     out.title = p.Title()?.to_string();
     out.artist = p.Artist()?.to_string();
     if out.title.is_empty() {
@@ -929,7 +990,7 @@ fn read_session(ses: &GlobalSystemMediaTransportControlsSession, cmds: Vec<(i32,
     let mut settled = !need_art; // a capa desta faixa já está valendo
     let mut new_hash = 0u64;
     if out.has && need_art {
-        let dec = p.Thumbnail().ok().and_then(|t| t.OpenReadAsync().ok()).and_then(|a| a.get().ok()).and_then(|st| central::decode_thumb(&st));
+        let dec = p.Thumbnail().ok().and_then(|t| espera(t.OpenReadAsync(), 3000).ok()).and_then(|st| central::decode_thumb(&st));
         match dec {
             Some((w, h, px)) => {
                 let mut img = ui::Img { w, h, px };
@@ -998,6 +1059,8 @@ fn media_thread() {
     let mut toks: (EventRegistrationToken, EventRegistrationToken, EventRegistrationToken) = Default::default();
     let mut last_key = String::new();
     let mut ret = Retentar::default();
+    let mut rajada: VecDeque<u64> = VecDeque::new();
+    let mut avisou_rajada = false;
     loop {
         let (rebind, cmds) = {
             let mut g = MMX.lock().unwrap();
@@ -1024,6 +1087,7 @@ fn media_thread() {
             m.rebind = false;
             (r, std::mem::take(&mut m.cmds))
         };
+        let lido_at = unsafe { GetTickCount64() };
         if rebind {
             let pick = pick_session(&mgr);
             let same = match (&pick, &ses) {
@@ -1044,7 +1108,12 @@ fn media_thread() {
         }
         let ok = match &ses {
             Some(x) => read_session(x, cmds, &mut last_key, &mut ret).is_ok(),
-            None => false,
+            None => {
+                if !cmds.is_empty() {
+                    log!("ilha: nenhuma sessão de mídia para o comando {}", cmds[0].0);
+                }
+                false
+            }
         };
         if !ok {
             // sem sessão, ou ela fechando (o Windows devolve objetos nulos)
@@ -1053,10 +1122,57 @@ fn media_thread() {
                 m.md.playing = false;
             });
         }
-        post(WM_IL_MEDIA, 0, 0);
+        // GitHub #197: um WM_IL_MEDIA na fila por vez (cada um repinta o painel inteiro). Uma rajada de eventos do app
+        // (alguns mandam dezenas ao pausar) enchia a fila da ilha mais rápido do que ela pintava, e o Shell parava de
+        // responder ao mouse ("Não respondendo")
+        if !MEDIA_NA_FILA.swap(true, Ordering::AcqRel) && !post(WM_IL_MEDIA, 0, 0) {
+            MEDIA_NA_FILA.store(false, Ordering::Release);
+        }
+        crate::widgets::musica_mudou();
+        // e no máximo ~20 leituras por segundo: os eventos que chegarem neste meio tempo viram uma leitura só
+        let gasto = unsafe { GetTickCount64() } - lido_at;
+        if gasto < 50 {
+            std::thread::sleep(std::time::Duration::from_millis(50 - gasto));
+        }
+        rajada.push_back(lido_at);
+        while rajada.front().is_some_and(|&t| lido_at - t > 5000) {
+            rajada.pop_front();
+        }
+        if rajada.len() >= 60 && !avisou_rajada {
+            avisou_rajada = true;
+            log!("ilha: o app de mídia mandou {} eventos em 5 s (leituras juntadas)", rajada.len());
+        }
     }
 }
-fn media_start() {
+/// o que está tocando, para o widget da mesa
+#[derive(Default)]
+pub struct Tocando {
+    pub has: bool,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub aumid: String,
+    pub art: Vec<u8>,
+    pub aw: u32,
+    pub ah: u32,
+    pub art_gen: u32,
+}
+/// atualiza `t`; true se algo que aparece mudou (a posição da faixa não conta). A capa só é copiada quando é outra
+pub fn tocando(t: &mut Tocando) -> bool {
+    with_m(|m| {
+        let d = &m.md;
+        if t.has == d.has && t.playing == d.playing && t.art_gen == d.art_gen && t.title == d.title && t.artist == d.artist && t.aumid == d.aumid {
+            return false;
+        }
+        if t.art_gen != d.art_gen {
+            (t.art, t.aw, t.ah, t.art_gen) = (d.art.clone(), d.aw, d.ah, d.art_gen);
+        }
+        (t.has, t.playing) = (d.has, d.playing);
+        (t.title, t.artist, t.aumid) = (d.title.clone(), d.artist.clone(), d.aumid.clone());
+        true
+    })
+}
+pub fn media_start() {
     if shell::foto() || M_THREAD.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -1069,7 +1185,8 @@ fn media_start() {
         media_thread();
     });
 }
-fn media_cmd(c: i32, v: f64) {
+/// 1 tocar/pausar, 2 próxima, 3 anterior, 4 aleatório, outro: ir para o segundo `v`
+pub fn media_cmd(c: i32, v: f64) {
     with_m(|m| {
         m.cmds.push((c, v));
         m.wake = true;
@@ -1277,6 +1394,7 @@ fn step_bars() {
 // ================= Sistema
 fn sample_stats() {
     let st = s();
+    st.stats_at = anim::now();
     unsafe {
         let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
@@ -1698,20 +1816,24 @@ fn head_h() -> f32 {
     }
 }
 fn top_off() -> f32 {
+    let sobe = s().sobe.x;
     if notch() {
-        0.0
+        -sobe * (s().bar_pt + 6.0)
     } else {
         let st = s();
         let base = ((st.bar_pt - PILL_H) / 2.0).max(0.0);
         // o painel grande no estilo Ilha desce para baixo da barra de menus (01/12/2026: em cima dela, a barra roubava os
         // cliques do trilho de ícones); a descida anda com a mola do painel
         let alvo = if ia().grande && st.mode == Mode::Open { st.bar_pt + 6.0 } else { base };
-        mola_k(K_TOPO, alvo, 0.42, 0.75, 0.05, None)
+        mola_k(K_TOPO, alvo, 0.42, 0.75, 0.05, None) - sobe * (base + PILL_H + 6.0)
     }
 }
 const K_TOPO: u64 = 0xA100_0000_0000_0040;
 fn want() -> Mode {
     let st = s();
+    if st.overview {
+        return Mode::Hidden;
+    }
     if ia().fase != IaFase::Nada && !st.full && !(ia().no_painel && st.open_on && st.on) {
         return Mode::Ia; // a IA aparece mesmo com a ilha desligada (só enquanto conversa)
     }
@@ -1730,6 +1852,8 @@ fn want() -> Mode {
         Mode::Media
     } else if st.t_run {
         Mode::Timer
+    } else if claude_ativo() {
+        Mode::Claude
     } else if st.style == Style::Aviso && st.priv_ == 0 && !ia().mascote && !topo_revela() {
         Mode::Hidden
     } else {
@@ -1756,13 +1880,14 @@ fn size_of(m: Mode) -> Size {
     let pv = if st.priv_ != 0 { 16.0 } else { 0.0 };
     if m == Mode::Open && ia().grande {
         // o painel do assistente
+        let (pw, ph) = (panel_w(), panel_h());
         return if !notch() {
             let r = if liquid::golden() { 30.0 } else if liquid::leopard() { 12.0 } else { 24.0 };
-            sz(PANEL_W, 28.0 + PANEL_H, r, r)
+            sz(pw, 28.0 + ph, r, r)
         } else if liquid::leopard() {
-            sz(PANEL_W, st.bar_pt + PANEL_H, 0.0, 10.0)
+            sz(pw, st.bar_pt + ph, 0.0, 10.0)
         } else {
-            sz(PANEL_W + 38.0, st.bar_pt + PANEL_H, 19.0, 24.0)
+            sz(pw + 38.0, st.bar_pt + ph, 19.0, 24.0)
         };
     }
     if m == Mode::Ia {
@@ -1780,7 +1905,7 @@ fn size_of(m: Mode) -> Size {
             // o HUD do 10.5 pendurado reto da barra, cantos de painel 6/10
             return match m {
                 Mode::Idle => sz(NOTCH_W + pv, h, 0.0, 6.0),
-                Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
+                Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
                 Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
@@ -1789,7 +1914,7 @@ fn size_of(m: Mode) -> Size {
         }
         return match m {
             Mode::Idle => sz(NOTCH_W + pv, h, 6.0, 9.0),
-            Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
+            Mode::Media | Mode::Timer | Mode::Claude => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
             Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
@@ -1798,7 +1923,7 @@ fn size_of(m: Mode) -> Size {
     }
     match m {
         Mode::Idle => sz(112.0 + pv, PILL_H, 11.0, 11.0),
-        Mode::Media | Mode::Timer => sz(150.0 + pv, PILL_H, 11.0, 11.0),
+        Mode::Media | Mode::Timer | Mode::Claude => sz(150.0 + pv, PILL_H, 11.0, 11.0),
         Mode::Hud => sz(176.0, PILL_H, 11.0, 11.0),
         Mode::Peek => sz(320.0, 54.0, 20.0, 20.0),
         Mode::Open => {
@@ -1814,6 +1939,8 @@ fn size_of(m: Mode) -> Size {
         Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
     }
 }
+/// o TM_STATS está armado (GitLab #27: armar uma vez só)
+static STATS_ARMADO: AtomicBool = AtomicBool::new(false);
 /// o período armado do TM_IA (0 = desligado)
 static RITMO_IA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn update_timers() {
@@ -1834,12 +1961,17 @@ fn update_timers() {
         } else {
             let _ = KillTimer(st.wnd, TM_TICK);
         }
+        // GitLab #27: o update_timers roda a cada quadro do TM_IA/TM_EQ (66/33 ms); re-armar o TM_STATS a cada chamada
+        // adiava o relógio para sempre (CPU 0%, memória e rede paradas). Arma só quando liga; e, se o WM_TIMER atrasar
+        // (a fila cheia de quadros), a amostra vence aqui mesmo depois de 1 s
         if st.shown && st.mode == Mode::Open && st.tab == TAB_STATS {
-            if st.st.cpu.is_empty() && st.last_kern == 0 {
+            if (st.st.cpu.is_empty() && st.last_kern == 0) || anim::now() - st.stats_at >= 1000.0 {
                 sample_stats();
             }
-            SetTimer(st.wnd, TM_STATS, 1000, None);
-        } else {
+            if !STATS_ARMADO.swap(true, Ordering::Relaxed) {
+                SetTimer(st.wnd, TM_STATS, 1000, None);
+            }
+        } else if STATS_ARMADO.swap(false, Ordering::Relaxed) {
             let _ = KillTimer(st.wnd, TM_STATS);
         }
         // a IA: barrinhas e pontinhos a 30 q/s só enquanto ouve, pensa ou fala
@@ -1866,6 +1998,7 @@ fn update_timers() {
             let _ = KillTimer(st.wnd, TM_IA);
         }
     }
+    claude_timers();
 }
 fn place() {
     let st = s();
@@ -1960,10 +2093,12 @@ fn update() {
     fora_vigia();
     let mut m = want();
     // ia aparecer do nada: confere antes se não há algo em tela cheia
-    if m != Mode::Hidden && !st.shown && st.foto.is_none() && full_on_primary() {
-        st.full = true;
-        log!("ilha: tela cheia, some");
-        m = Mode::Hidden;
+    if m != Mode::Hidden && !st.shown && st.foto.is_none() {
+        if let Some(j) = janela_cheia() {
+            st.full = true;
+            log!("ilha: tela cheia, continua escondida ({})", shell::class_name(j));
+            m = Mode::Hidden;
+        }
     }
     let now = anim::now();
     if m != st.mode {
@@ -2000,6 +2135,7 @@ fn update() {
         st.rt = Spr { x: z0.rt, v: 0.0, t: z.rt };
         st.rb = Spr { x: z0.rb, v: 0.0, t: z.rb };
         st.a = Spr { x: 0.0, v: 0.0, t: 1.0 };
+        st.vid = Spr::default();
         st.prev = Mode::Hidden;
         place();
         st.shown = true;
@@ -2140,8 +2276,9 @@ struct Ia {
     linhas: usize,
     /// o humor extra da resposta (rindo de uma piada, carinho com um obrigado, bravo com xingamento)
     emocao: Option<Humor>,
-    /// ilha_tamanho=grande: a ilha aberta vira o painel do assistente
+    /// ilha_tamanho=medio/grande: a ilha aberta vira o painel do assistente
     grande: bool,
+    panel_z: f32,
     /// a conversa começou no painel (escrevendo ou no microfone dele): fica nele, sem a barra da IA
     no_painel: bool,
     /// o campo de escrever do painel tem o teclado
@@ -2472,10 +2609,13 @@ fn ia_sistema() -> String {
     let cli = matches!(shell::setting("siri_provedor", "0").as_str(), "11" | "12");
     if cli && shell::setting("ilha_ia_agente", "0") == "1" {
         t += " AGENT MODE IS ON: besides the @ commands above, you can do anything else the user asks on this PC yourself, with your own tools (run PowerShell or other commands, read and edit files, control apps and windows, for example close a Chrome tab or change a setting). Do it instead of saying you can't; keep the @ commands for the simple things they cover. Before anything destructive or hard to undo, ask first.";
+    } else if crate::siri::agente_api_ativo() {
+        // GitLab #2: Groq, OpenAI e os outros por chave com a ferramenta run_powershell (siri_agente_api.rs)
+        t += " AGENT MODE IS ON: besides the @ commands above, you can do other things the user asks on this PC yourself with the run_powershell tool. Do it instead of saying you can't; keep the @ commands for the simple things they cover. Before anything destructive or hard to undo, ask first.";
     } else if shell::setting("ilha_ia_agente", "0") == "1" {
         // GitLab #5: o modo agente ligado com Groq/Gemini/... (só o Claude Code e o Codex têm ferramentas próprias); antes
         // o texto mandava ligar um modo que já estava ligado
-        t += " The agent mode is turned on, but it only works when the AI is Claude Code or Codex, and you are not one of them. If the user asks for something these commands can't do (editing files, closing a browser tab, changing a setting...), say briefly that you can't, and that for that the AI in Apple Intelligence & Siri settings must be Claude Code or Codex.";
+        t += " The agent mode is turned on, but it only works when the AI is Claude Code or Codex, and you are not one of them. If the user asks for something these commands can't do (editing files, closing a browser tab, changing a setting...), say briefly that you can't, and that for that the AI in Apple Intelligence & Siri settings must be Claude Code or Codex, or, with Groq, OpenAI and other services that use an API key (not Gemini), the option \"Agent mode with API services\" in the Island settings must be on.";
     } else {
         t += " If the user asks for something these commands can't do (editing files, closing a browser tab, changing a setting...), say briefly that it needs the agent mode, which can be turned on in the Island settings (with Claude Code or Codex as the AI).";
     }
@@ -2737,9 +2877,7 @@ fn ia_pc(c: &str, a: &str) -> String {
             "sleep" => {
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
-                    unsafe {
-                        let _ = comum::windows::Win32::System::Power::SetSuspendState(false, false, false);
-                    }
+                    crate::bloqueio::repousar();
                 });
                 tr("Suspendendo")
             }
@@ -2972,6 +3110,11 @@ unsafe fn glyph(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, g: u16, tf: 
     dc.DrawText(&[g], tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
 unsafe fn sym(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, name: &str, r: RectF, c: Cor) {
+    if name == "claude.spark" {
+        // a estrela do Claude (não é um símbolo SF): desenhada parada
+        claude_spark(dc, br, pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), (r.right - r.left).min(r.bottom - r.top) / 2.0, c, None);
+        return;
+    }
     br.SetColor(&tinta(&c));
     simbolo::draw(&dc.cast().unwrap(), name, r, &br.cast().unwrap());
 }
@@ -3139,7 +3282,7 @@ unsafe fn draw_progress(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, tr: 
         dc.FillRoundedRectangle(&comum::rr(rf(fill.left, fill.top, fill.right, (fill.top + fill.bottom) / 2.0), r / 2.0, r / 2.0), br);
     }
 }
-const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A];
+const TAB_GLYPH: [u16; TAB_N] = [0xE80F, 0xE916, 0xE77F, 0xE7B8, 0xE9D9, 0xE99A, 0xE945];
 /// b = o corpo (no notch, sem as orelhas); o cabeçalho fica na faixa da barra de menus
 unsafe fn draw_header(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) {
     draw_header_com(dc, br, b, true);
@@ -3153,7 +3296,7 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
         if !abas {
             break;
         }
-        if i == TAB_IA && !ia().on {
+        if (i == TAB_IA && !ia().on) || (i == TAB_CLAUDE && !claude_on()) {
             continue;
         }
         let r = rf(x, cy - 9.0, x + 24.0, cy + 9.0);
@@ -3170,9 +3313,11 @@ unsafe fn draw_header_com(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b:
             chip(dc, br, r, chip_r(18.0), if on { 1.0 } else { 0.0 });
         }
         // os símbolos SF das abas (01/12/2026: no lugar dos glifos da fonte do Windows); o glifo fica de reserva
-        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles"];
+        const TAB_SYM: [&str; TAB_N] = ["music.note", "timer", "paperclip", "folder.fill", "chart.bar.fill", "sparkles", "claude.spark"];
         br.SetColor(&tinta(&if on { WHITE } else { GRAY }));
-        if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
+        if i == TAB_CLAUDE {
+            sym(dc, br, TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 12.0), if on { CLAUDE_COR } else { GRAY });
+        } else if !simbolo::draw(&dc.cast().unwrap(), TAB_SYM[i], around((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 12.0, 11.0), &br.cast().unwrap()) {
             glyph(dc, br, *g, &f.icon_s, r, if on { WHITE } else { GRAY });
         }
         add_hit(HitId::Tab, r, i as i32);
@@ -3252,12 +3397,26 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     if letra_h() > 0.0 {
         // #342: a linha da letra embaixo dos botões (na introdução já mostra a primeira frase)
         let lc = if st.theme == Theme::Leopard { accent() } else { WHITE };
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l + 4.0, cy + 9.0, r - 4.0, cy + 29.0), D2D1_COLOR_F { a: 0.86, ..lc });
+        text(dc, br, &crate::letra::texto(pos), &f.letra, rf(l + 4.0, cy + 19.0, r - 4.0, cy + 51.0), D2D1_COLOR_F { a: 0.95, ..lc });
     }
-    for (id, x) in [(HitId::Shuf, cx - 100.0), (HitId::Prev, cx - 50.0), (HitId::Play, cx), (HitId::Next, cx + 50.0), (HitId::Out, cx + 100.0)] {
+    // o aleatório e o repetir entram só quando o app deixa trocar algum deles: 7 botões a 40 um do outro (o que o app não
+    // deixa fica apagado); senão, os 5 de sempre a 50
+    let modos = has && (st.m.can_shuffle || st.m.can_repeat);
+    let botoes: &[(HitId, f32)] = if modos {
+        &[(HitId::Shuf, -120.0), (HitId::Embaralha, -80.0), (HitId::Prev, -40.0), (HitId::Play, 0.0), (HitId::Next, 40.0), (HitId::Repete, 80.0), (HitId::Out, 120.0)]
+    } else {
+        &[(HitId::Shuf, -100.0), (HitId::Prev, -50.0), (HitId::Play, 0.0), (HitId::Next, 50.0), (HitId::Out, 100.0)]
+    };
+    for &(id, dx) in botoes {
+        let x = cx + dx;
         let k = if id == HitId::Play { 32.0 } else { 28.0 };
         let rr_ = around(x, cy, k, k);
-        let live = has || id == HitId::Out;
+        let live = match id {
+            HitId::Out => true,
+            HitId::Embaralha => has && st.m.can_shuffle,
+            HitId::Repete => has && st.m.can_repeat,
+            _ => has,
+        };
         if live && (hover(id, 0) || st.press_hit == id) {
             chip(dc, br, rr_, k / 2.0, if st.press_hit == id { 2.0 } else { 1.0 });
         }
@@ -3282,6 +3441,21 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
                 }
             }
             HitId::Out => sym(dc, br, "airplay.audio", around((rr_.left + rr_.right) / 2.0, (rr_.top + rr_.bottom) / 2.0, 13.0, 13.0), WHITE), // a saída de som (o menu Som)
+            HitId::Embaralha | HitId::Repete => {
+                let aceso = if id == HitId::Embaralha { st.m.shuffle } else { st.m.repeat != 0 };
+                let c = if !live {
+                    GRAY2
+                } else if aceso {
+                    if st.theme == Theme::Sequoia {
+                        st.m.tint
+                    } else {
+                        accent()
+                    }
+                } else {
+                    WHITE
+                };
+                modo_simbolo(dc, br, id, st.m.repeat == 1, pt(x, cy), 14.0, c);
+            }
             HitId::Play => {
                 if st.m.playing {
                     sym(dc, br, "pause.fill", around(x, cy, 13.0, 17.0), ink);
@@ -3307,6 +3481,65 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
             add_hit(id, rr_, 0);
         }
     }
+}
+/// o símbolo do aleatório (shuffle) ou do repetir (repeat / repeat.1, com o "1" no meio quando repete a faixa),
+/// desenhado em traço: o pacote de símbolos SF não tem nenhum dos dois. `s` é a largura
+unsafe fn modo_simbolo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, id: HitId, um: bool, c: Ponto, s: f32, cor: Cor) {
+    let Ok(g) = ui::d2d().CreatePathGeometry() else { return };
+    let Ok(sk) = g.Open() else { return };
+    let (w, h) = (s / 2.0, s * 0.34);
+    let (x0, x1, y0, y1) = (c.x - w, c.x + w, c.y - h, c.y + h);
+    let qb = |a: Ponto, b: Ponto| D2D1_QUADRATIC_BEZIER_SEGMENT { point1: a, point2: b };
+    let ponta = s * 0.2; // o tamanho da cabeça da seta
+    let mut setas: Vec<(Ponto, f32)> = Vec::new(); // a ponta e o sentido (1 = direita, -1 = esquerda)
+    if id == HitId::Repete {
+        let rad = h * 0.9;
+        sk.BeginFigure(pt(x0, c.y + h * 0.2), D2D1_FIGURE_BEGIN_HOLLOW);
+        sk.AddLine(pt(x0, y0 + rad));
+        sk.AddQuadraticBezier(&qb(pt(x0, y0), pt(x0 + rad, y0)));
+        sk.AddLine(pt(x1 - ponta, y0));
+        sk.EndFigure(D2D1_FIGURE_END_OPEN);
+        sk.BeginFigure(pt(x1, c.y - h * 0.2), D2D1_FIGURE_BEGIN_HOLLOW);
+        sk.AddLine(pt(x1, y1 - rad));
+        sk.AddQuadraticBezier(&qb(pt(x1, y1), pt(x1 - rad, y1)));
+        sk.AddLine(pt(x0 + ponta, y1));
+        sk.EndFigure(D2D1_FIGURE_END_OPEN);
+        setas.push((pt(x1, y0), 1.0));
+        setas.push((pt(x0, y1), -1.0));
+        if um {
+            // repeat.1: o "1" pequeno no meio do laço
+            let (t, b_) = (c.y - h * 0.5, c.y + h * 0.5);
+            sk.BeginFigure(pt(c.x - w * 0.2, t + h * 0.25), D2D1_FIGURE_BEGIN_HOLLOW);
+            sk.AddLine(pt(c.x + w * 0.02, t));
+            sk.AddLine(pt(c.x + w * 0.02, b_));
+            sk.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    } else {
+        // as duas setas que se cruzam, as duas para a direita
+        for (a, b_) in [(y1, y0), (y0, y1)] {
+            sk.BeginFigure(pt(x0, a), D2D1_FIGURE_BEGIN_HOLLOW);
+            sk.AddLine(pt(x0 + w * 0.35, a));
+            sk.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(c.x, a), point2: pt(c.x, b_), point3: pt(x1 - w * 0.55, b_) });
+            sk.AddLine(pt(x1 - ponta, b_));
+            sk.EndFigure(D2D1_FIGURE_END_OPEN);
+            setas.push((pt(x1, b_), 1.0));
+        }
+    }
+    let _ = sk.Close();
+    let ss = ui::d2d().CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_FLAT, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() }, None).ok();
+    br.SetColor(&tinta(&cor));
+    dc.DrawGeometry(&g, br, (s * 0.115).max(1.2), ss.as_ref());
+    // as cabeças das setas, cheias
+    let Ok(gs) = ui::d2d().CreatePathGeometry() else { return };
+    let Ok(sk) = gs.Open() else { return };
+    for (p, d) in setas {
+        sk.BeginFigure(pt(p.x + d * s * 0.04, p.y), D2D1_FIGURE_BEGIN_FILLED);
+        sk.AddLine(pt(p.x - d * ponta * 1.3, p.y - ponta));
+        sk.AddLine(pt(p.x - d * ponta * 1.3, p.y + ponta));
+        sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+    let _ = sk.Close();
+    dc.FillGeometry(&gs, br, None);
 }
 unsafe fn ring(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, c: Ponto, rad: f32, f: f32, stroke: f32) {
     br.SetColor(&tinta(&col(1.0, 0.62, 0.04, 0.22)));
@@ -4727,8 +4960,7 @@ unsafe fn draw_lista(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, l: f32,
             br.SetColor(&tinta(&GREEN));
             dc.FillEllipse(&ell(cc, 6.0, 6.0), br);
             br.SetColor(&tinta(&col(0.0, 0.0, 0.0, 0.85)));
-            dc.DrawLine(pt(cc.x - 3.0, cc.y), pt(cc.x - 1.0, cc.y + 2.5), br, 1.5, None);
-            dc.DrawLine(pt(cc.x - 1.0, cc.y + 2.5), pt(cc.x + 3.2, cc.y - 2.5), br, 1.5, None);
+            draw_polyline(dc, br, &[pt(cc.x - 3.0, cc.y), pt(cc.x - 1.0, cc.y + 2.5), pt(cc.x + 3.2, cc.y - 2.5)], 1.5, false, None);
         } else {
             br.SetColor(&tinta(&if hover(HitId::IaItem, k as i32) { ac } else { GRAY }));
             dc.DrawEllipse(&ell(cc, 5.5, 5.5), br, 1.3, None);
@@ -4932,8 +5164,7 @@ unsafe fn draw_ia(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF) 
     let cx = (xr.left + xr.right) / 2.0;
     let k = 3.6;
     br.SetColor(&tinta(&if hover(HitId::IaX, 0) { WHITE } else { GRAY }));
-    dc.DrawLine(pt(cx - k, cy - k), pt(cx + k, cy + k), br, 1.6, None);
-    dc.DrawLine(pt(cx - k, cy + k), pt(cx + k, cy - k), br, 1.6, None);
+    draw_strokes(dc, br, &[(pt(cx - k, cy - k), pt(cx + k, cy + k)), (pt(cx - k, cy + k), pt(cx + k, cy - k))], 1.6, None);
     add_hit(HitId::IaX, xr, 0);
     let mut zr = xr.left - 10.0;
     if st.on {
@@ -5658,6 +5889,22 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     if has {
         add_hit(HitId::Shuf, lr_, 0);
     }
+    // o aleatório e o repetir (só quando o app deixa trocar um deles e cabem antes do volume)
+    if has && (st.m.can_shuffle || st.m.can_repeat) && cx + 120.0 < r - 136.0 {
+        for (id, bx) in [(HitId::Embaralha, cx - 104.0), (HitId::Repete, cx + 104.0)] {
+            let live = if id == HitId::Embaralha { st.m.can_shuffle } else { st.m.can_repeat };
+            let rr = around(bx, cy, 32.0, 32.0);
+            if live && (hover(id, 0) || st.press_hit == id) {
+                chip(dc, br, rr, 16.0, if st.press_hit == id { 2.0 } else { 1.0 });
+            }
+            let aceso = if id == HitId::Embaralha { st.m.shuffle } else { st.m.repeat != 0 };
+            let c = if !live { col(1.0, 1.0, 1.0, 0.3) } else if aceso { tc } else { clarear(tc, 0.85) };
+            modo_simbolo(dc, br, id, st.m.repeat == 1, pt(bx, cy), 17.0, c);
+            if live {
+                add_hit(id, rr, 0);
+            }
+        }
+    }
     for (id, bx) in [(HitId::Prev, cx - 56.0), (HitId::Next, cx + 56.0)] {
         let rr = around(bx, cy, 34.0, 34.0);
         if has && (hover(id, 0) || st.press_hit == id) {
@@ -5728,10 +5975,10 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
     // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
+    let mut vt = cy + 34.0;
     if has && letra_h() > 0.0 {
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
-        vt += 20.0;
+        text(dc, br, &crate::letra::texto(pos), &f.letra, rf(l, vt, r, vt + 32.0), col(1.0, 1.0, 1.0, 0.95));
+        vt += 34.0;
     }
     draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
 }
@@ -5741,7 +5988,7 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
 // ---- o painel (ilha_tamanho=grande, pedido de 01/12/2026: "a ilha se expanda igual à do vídeo"): a ilha aberta vira o
 // app do assistente, com a barra lateral (mascote, nome, estado, nível e as seções) e a seção escolhida à direita. Cada
 // seção é uma aba ou lista que já existe, desenhada maior (hitxf leva os cliques junto com a escala).
-const SECOES: [(&str, &str, usize, usize); 18] = [
+const SECOES: [(&str, &str, usize, usize); 19] = [
     ("Início", "sparkles", TAB_IA, SUB_INICIO),
     ("Conversa", "captions.bubble.fill", TAB_IA, 0),
     ("Memória", "pin.fill", TAB_IA, SUB_MEMORIA),
@@ -5754,6 +6001,7 @@ const SECOES: [(&str, &str, usize, usize); 18] = [
     ("Copiados", "paperclip", TAB_CLIP, 0),
     ("Estante", "folder.fill", TAB_SHELF, 0),
     ("Meu PC", "desktopcomputer", TAB_STATS, 0),
+    ("Claude", "claude.spark", TAB_CLAUDE, 0),
     ("Controles", "switch.2", TAB_IA, SUB_CONTROLE),
     ("Personalizar", "slider.horizontal.3", TAB_IA, SUB_PERSONALIZAR),
     ("Vozes", "waveform", TAB_IA, SUB_VOZES),
@@ -5765,6 +6013,9 @@ fn secao_visivel(i: usize) -> bool {
     let (_, _, tab, sub) = SECOES[i];
     if px_pagina_oculta(i) {
         return false; // escondida nos Ajustes da Ilha
+    }
+    if tab == TAB_CLAUDE {
+        return claude_on();
     }
     if tab != TAB_IA {
         return true;
@@ -6379,6 +6630,7 @@ unsafe fn draw_painel_corpo(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, 
         TAB_CLIP => px_copiados(dc, br, ca),
         TAB_SHELF => aba(draw_shelf, BODY_H),
         TAB_STATS => px_pc(dc, br, ca),
+        TAB_CLAUDE => aba(draw_claude, BODY_H),
         TAB_IA => match a.sub {
             SUB_INICIO => px_inicio(dc, br, ca),
             SUB_MEMORIA => px_memoria(dc, br, ca),
@@ -6418,8 +6670,9 @@ unsafe fn draw_painel(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: Rec
         dc.PopLayer();
     }
     let top0 = b.top + head_h() + if notch() { 4.0 } else { 6.0 };
-    let d = rf(0.0, 0.0, (b.right - b.left) / PANEL_Z, (b.bottom - top0) / PANEL_Z);
-    escalado(dc, PANEL_Z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
+    let z = panel_z();
+    let d = rf(0.0, 0.0, (b.right - b.left) / z, (b.bottom - top0) / z);
+    escalado(dc, z, b.left, top0, || draw_painel_corpo(dc, br, d, t));
 }
 unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mode, t: f64) {
     let st = s();
@@ -6444,6 +6697,10 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             draw_priv_dot(dc, br, closed_box)
         }
         Mode::Ia => draw_ia(dc, br, b),
+        Mode::Claude => {
+            draw_claude_fechada(dc, br, wing_l, wing_r, cy, closed_h);
+            draw_priv_dot(dc, br, closed_box);
+        }
         Mode::Media | Mode::Timer => {
             if m == Mode::Media {
                 // com o mascote: ele de fones ao lado da capa, balançando a cabeça (como no vídeo)
@@ -6474,6 +6731,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
             }
             if st.t_run {
                 text(dc, br, &clock(timer_left() / 1000.0), &f.wing_r, rf(wing_r - 60.0, cy - 8.0, wing_r, cy + 8.0), if st.t_paused { GRAY } else { ORANGE });
+            } else if claude_ativo() {
+                // música tocando e o Claude trabalhando: a estrela no lugar das barrinhas
+                claude_spark(dc, br, pt(wing_r - 8.0, cy), (closed_h * 0.32).clamp(5.0, 7.0), CLAUDE_COR, claude_tempo());
             } else {
                 draw_bars(dc, br, rf(wing_r - 18.0, cy - 6.0, wing_r, cy + 6.0));
             }
@@ -6513,6 +6773,10 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                     sym(dc, br, if st.copy_files { "folder.fill" } else { "checkmark" }, rf(wing_l + 2.0, cy - 6.0, wing_l + 16.0, cy + 6.0), GREEN);
                     text(dc, br, &tr("Copiado"), &f.wing_r, rf(rr - 120.0, cy - 8.0, rr, cy + 8.0), WHITE);
                 }
+                Hud::Aviso => {
+                    sym(dc, br, "checkmark", rf(wing_l + 2.0, cy - 6.0, wing_l + 16.0, cy + 6.0), GREEN);
+                    text(dc, br, &st.aviso_txt, &f.wing_r, rf((rr - 140.0).max(wing_l + 22.0), cy - 8.0, rr, cy + 8.0), WHITE);
+                }
                 Hud::Bat => {
                     let c = if st.bat_ac {
                         GREEN
@@ -6533,9 +6797,9 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 // o "olá" escrito da esquerda para a direita, como a caneta do Mac
                 if st.tf_ola.is_none() {
                     let tf = ui::format_face("Segoe Script", 26.0, DWRITE_FONT_WEIGHT_NORMAL);
-                    let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = comum::cjk::alinhar(&tf, DWRITE_TEXT_ALIGNMENT_CENTER);
                     let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
                     st.tf_ola = Some(tf);
                 }
                 let e = if anim::reduce_motion() { 1.0 } else { anim::ease_out(((t - 160.0) / 1150.0).clamp(0.0, 1.0) as f32) };
@@ -6597,6 +6861,7 @@ unsafe fn draw_content(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, m: Mo
                 TAB_CLIP => draw_clip(dc, br, b, y0),
                 TAB_SHELF => draw_shelf(dc, br, b, y0),
                 TAB_IA => draw_assist(dc, br, b, y0),
+                TAB_CLAUDE => draw_claude(dc, br, b, y0),
                 _ => draw_stats(dc, br, b, y0),
             }
             if e < 1.0 {
@@ -6767,8 +7032,16 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     if painel_grande {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
-    if usa_vidro() {
-        fill = col(0.0, 0.0, 0.0, 0.0); // issue #468: o vidro de baixo aparece
+    // issue #468: com o fundo de vidro, o corpo fica preto fechado (música, avisos, volume) e só vira vidro ao expandir:
+    // o preto some aos poucos por cima do vidro (st.vid), junto com a forma abrindo (07/12/2026: "tem que ficar preto
+    // ainda, só quando expande que fica em liquid glass"). Na foto (+vidro no estilo), o vidro é o papel de parede
+    // desfocado do modo foto, por baixo do preto
+    let gv = vidro_k();
+    if gv > 0.0 {
+        if st.foto.is_some() {
+            crate::backdrop::foto_vidro(dc, rf(p.left, p.top - 1.0, p.right, p.bottom), 0.0, vidro_tinta());
+        }
+        fill.a *= 1.0 - gv;
     }
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
@@ -6797,6 +7070,15 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         }
     } else {
         dc.FillRectangle(&body, &br);
+    }
+    if gv > 0.0 && st.foto.is_none() {
+        // a borda do vidro é o recorte da janela de vidro (sem suavização): um fio da tinta por dentro esconde os degraus
+        if let Some(g) = &geo {
+            let mut t = vidro_tinta();
+            t.a *= gv;
+            br.SetColor(&tinta(&t));
+            dc.DrawGeometry(g, &br, 1.5, None);
+        }
     }
     if pill && !painel_grande {
         if st.theme == Theme::Leopard {
@@ -6901,7 +7183,13 @@ fn frame() {
     moving |= st.h.step(dt, resp, damp, 0.05);
     moving |= st.rt.step(dt, resp, damp, 0.05);
     moving |= st.rb.step(dt, resp, damp, 0.05);
-    moving |= st.a.step(dt, 0.25, 1.0, 0.004);
+    // saindo por cima, some um pouco depois de subir; voltando, desce com um quique leve
+    let saindo = st.sobe.t > 0.5;
+    moving |= st.a.step(dt, if saindo { 0.34 } else { 0.25 }, 1.0, 0.004);
+    moving |= if saindo { st.sobe.step(dt, 0.32, 1.0, 0.002) } else { st.sobe.step(dt, 0.45, 0.78, 0.002) };
+    // o vidro entra junto com a forma abrindo e sai junto com ela fechando (sem quique: é só a troca do fundo)
+    st.vid.t = vidro_alvo();
+    moving |= st.vid.step(dt, if anim::reduce_motion() { 0.2 } else { 0.32 }, 1.0, 0.004);
     moving |= now - st.mode_at < if ia().grande { 900.0 } else { 320.0 } || now - st.tab_at < if ia().grande { 900.0 } else { 230.0 };
     moving |= st.mode == Mode::Peek && st.peek.ola && now - st.mode_at < 1500.0;
     if matches!(st.mode, Mode::Open | Mode::Media) {
@@ -6935,20 +7223,24 @@ fn inside(r: &RectF, p: Ponto) -> bool {
 fn hit_at(p: Ponto) -> Option<Hit> {
     s().hits.iter().rev().find(|h| inside(&h.r, p)).copied()
 }
-/// traz o app que está tocando
-fn activate(aumid: &str) {
+/// traz para a frente o app da sessão de mídia; false: não há janela dele nem como abrir
+pub fn activate(aumid: &str) -> bool {
     if aumid.is_empty() {
-        return;
+        return false;
     }
     let al = aumid.to_lowercase();
     if let Some(a) = apps::list().iter_mut().find(|a| !a.wins.is_empty() && (a.id.to_lowercase() == format!("aumid:{al}") || (al.len() > 4 && a.id.rsplit('\\').next().unwrap_or("").to_lowercase() == al))) {
         apps::activate(a);
-        return;
+        return true;
+    }
+    if !aumid.contains('!') {
+        return false;
     }
     let t = format!("shell:AppsFolder\\{aumid}");
-    if aumid.contains('!') && !apps::activate_packaged(&t, "") {
+    if !apps::activate_packaged(&t, "") {
         shell::abrir(Some("open"), &t, "", "", SW_SHOWNORMAL);
     }
+    true
 }
 /// aberta só por passar o ponteiro (sem clique dentro): fecha quando o ponteiro sai, como antes (issue #565, 02/12/2026:
 /// com o Chat sem fechar por saída, a ilha aberta de passagem ficava aberta)
@@ -7011,6 +7303,19 @@ fn click_hit(h: Hit, p: Ponto) {
         HitId::Next => media_cmd(2, 0.0),
         HitId::Prev => media_cmd(3, 0.0),
         HitId::Shuf => letra_toggle(), // #342: liga/desliga a letra na ilha e na barra
+        HitId::Embaralha => {
+            st.m.shuffle = !st.m.shuffle; // já mostra o novo estado; o evento confirma
+            media_cmd(4, if st.m.shuffle { 1.0 } else { 0.0 });
+        }
+        HitId::Repete => {
+            // como no Music: nenhum -> a lista -> a faixa -> nenhum
+            st.m.repeat = match st.m.repeat {
+                0 => 2,
+                2 => 1,
+                _ => 0,
+            };
+            media_cmd(6, st.m.repeat as f64);
+        }
         HitId::Out => {
             close();
             match menubar::sound_icon() {
@@ -7253,7 +7558,20 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_LETRA => {
+            if st.letra_on {
+                update();
+                menubar::update();
+                if !st.running && st.shown {
+                    paint();
+                }
+            }
+            return LRESULT(0);
+        }
         WM_IL_MEDIA => {
+            if wp.0 == 0 {
+                MEDIA_NA_FILA.store(false, Ordering::Release); // o próximo aviso da thread da mídia pode entrar na fila
+            }
             let was = st.m.playing;
             let md = with_m(|x| x.md.clone());
             // a mídia "sumiu": muitos apps passam um instante por "sem sessão" ao trocar de faixa; só vale depois de 1,5 s
@@ -7263,10 +7581,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             let _ = KillTimer(h, TM_GONE);
             st.m = md;
-            // #342: faixa nova, letra nova. Só com a letra ligada: a busca manda o título e o artista para o NetEase
-            if st.letra_on && (st.m.title != st.letra_t || st.m.artist != st.letra_a) {
-                st.letra_t = st.m.title.clone();
-                st.letra_a = st.m.artist.clone();
+            // #342: faixa nova, letra nova. A busca online só é feita com a letra ligada.
+            if st.letra_on && st.m.has {
                 crate::letra::pedir(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
             }
             if was && !st.m.playing && st.m.has {
@@ -7325,6 +7641,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     4000,
                 );
             }
+            return LRESULT(0);
+        }
+        WM_IL_CLAUDE => {
+            claude_chegou();
             return LRESULT(0);
         }
         WM_IL_CAPS => {
@@ -7494,9 +7814,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_IL_BRI => {
             // o brilho da tela mudou; arrastando na Central não mostra
-            if st.on && st.vol_on && !st.full && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
+            if st.on && st.vol_on && !st.full && !st.overview && !st.peek_on && st.mode != Mode::Open && !central::is_open() {
                 st.bri = (wp.0 as i32).clamp(0, 100) as f32 / 100.0;
                 show_hud(Hud::Bri, 1500);
+                // !47 (Hoàng Việt Quang): o aviso de brilho do Windows 11 aparecia junto com o da Ilha; é a mesma janela do
+                // aviso de volume, escondida pelo mesmo caminho
+                crate::som::esconde_osd_windows();
             }
             return LRESULT(0);
         }
@@ -7546,10 +7869,21 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     st.full_checado = 0;
                     set_fullscreen(bloqueio::active());
                 }
+                TM_SOME => {
+                    let _ = KillTimer(h, TM_SOME);
+                    if st.full && st.shown {
+                        hide_now();
+                    }
+                }
                 TM_CLIP => {
                     let _ = KillTimer(h, TM_CLIP);
                     read_clipboard();
                     if st.mode == Mode::Open && st.tab == TAB_CLIP && !st.running {
+                        paint();
+                    }
+                }
+                TM_CLAUDE => {
+                    if !st.running {
                         paint();
                     }
                 }
@@ -7565,6 +7899,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                     if st.hover_in && !matches!(st.mode, Mode::Open | Mode::Peek | Mode::Ia) {
                         if st.mode == Mode::Timer {
                             st.tab = TAB_TIMER;
+                        } else if st.mode == Mode::Claude {
+                            st.tab = TAB_CLAUDE;
                         }
                         st.open_on = true;
                         DE_PASSAGEM.store(true, Ordering::Relaxed);
@@ -8047,6 +8383,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
             } else if st.mode != Mode::Open {
                 let _ = KillTimer(h, TM_HOVER);
+                if st.mode == Mode::Claude {
+                    st.tab = TAB_CLAUDE;
+                }
                 st.open_on = true;
                 update();
             }
@@ -8093,7 +8432,7 @@ fn fmt(size: f32, wt: DWRITE_FONT_WEIGHT, a: DWRITE_TEXT_ALIGNMENT, icons: bool)
         // Leopard: a Lucida da barra de menus do tema
         let f = ui::format_face("Lucida Sans Unicode", size - 0.5, if wt.0 >= DWRITE_FONT_WEIGHT_SEMI_BOLD.0 { DWRITE_FONT_WEIGHT_BOLD } else { wt });
         unsafe {
-            let _ = f.SetTextAlignment(a);
+            let _ = comum::cjk::alinhar(&f, a);
         }
         f
     } else {
@@ -8101,7 +8440,7 @@ fn fmt(size: f32, wt: DWRITE_FONT_WEIGHT, a: DWRITE_TEXT_ALIGNMENT, icons: bool)
     };
     unsafe {
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
         if !icons {
             let sign = ui::dw().CreateEllipsisTrimmingSign(&tf).ok();
             let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
@@ -8117,6 +8456,13 @@ fn make_fonts() {
     use DWRITE_TEXT_ALIGNMENT_CENTER as C;
     use DWRITE_TEXT_ALIGNMENT_LEADING as L;
     use DWRITE_TEXT_ALIGNMENT_TRAILING as T;
+    let letra_tf = fmt(11.5, SB, C, false);
+    unsafe {
+        let _ = comum::cjk::quebrar(&letra_tf, DWRITE_WORD_WRAPPING_WRAP);
+        let sign = ui::dw().CreateEllipsisTrimmingSign(&letra_tf).ok();
+        let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_WORD, delimiter: 0, delimiterCount: 0 };
+        let _ = letra_tf.SetTrimming(&t, sign.as_ref());
+    }
     s().fonts = Some(Fonts {
         title: fmt(12.5, SB, L, false),
         sub: fmt(11.0, N, L, false),
@@ -8130,11 +8476,12 @@ fn make_fonts() {
         icon_s: fmt(12.0, N, C, true),
         icon_l: fmt(20.0, N, C, true),
         sub_c: fmt(11.0, N, C, false),
+        letra: letra_tf,
     });
     // a resposta da IA, com quebra de linha
     let tf = if s().theme == Theme::Leopard { ui::format_face("Lucida Sans Unicode", 12.0, N) } else { ui::format(12.5, N, false, L) };
     unsafe {
-        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
         let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
     ia().tf_resp = Some(tf);
@@ -8151,15 +8498,88 @@ struct Vidro {
     /// a região da janela de vidro (a mesma da ilha): sem ela, a janela inteira (o painel grande: ~970x650) pegava os
     /// cliques e a rolagem do PC embaixo dela, pois WS_EX_TRANSPARENT sem WS_EX_LAYERED não deixa o clique passar
     /// (issues #507 #516 #546, 02/12/2026)
-    rgn: Option<RECT>,
+    /// 07/12/2026: o recorte é o contorno da forma deste quadro (com as orelhas do notch), não mais o retângulo da ilha
+    /// None = ainda sem recorte: a janela começa sem nenhum (o retângulo inteiro dela, invisível, pegava os cliques no
+    /// alto do Chrome até a 1ª abertura; 07/12/2026)
+    rgn: Option<Vec<POINT>>,
+    /// a peça de vidro (px): o tamanho FINAL da forma aberta, com folga, e só cresce enquanto o vidro aparece. Antes a
+    /// peça mudava a cada quadro da mola e o vidro real ficava parado num tamanho do meio da abertura (~600x340) até a
+    /// mola parar, e pulava para o tamanho certo (~360 ms): "quando abre ele fica meio que bugado". Agora a peça é
+    /// desenhada uma vez e o que anda com a mola é o recorte da janela, que o DWM aplica junto com o da ilha
+    peca: Option<RectF>,
 }
-static VIDRO: Global<Vidro> = Global::new(Vidro { back: HWND(std::ptr::null_mut()), ok: false, on: false, rgn: None });
+static VIDRO: Global<Vidro> = Global::new(Vidro { back: HWND(std::ptr::null_mut()), ok: false, on: false, rgn: None, peca: None });
+/// a foto com o vidro: --painel=ilha:notch+vidro:aberta (o vidro de verdade é outra janela, que a foto não tem)
+static VIDRO_FOTO: AtomicBool = AtomicBool::new(false);
 fn vidro() -> &'static mut Vidro {
     VIDRO.get()
 }
 fn usa_vidro() -> bool {
     let v = vidro();
     v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none()
+}
+/// expandida (painel aberto, a barra do assistente): vidro; fechada, música, avisos e volume: preto
+fn vidro_alvo() -> f32 {
+    if matches!(s().mode, Mode::Open | Mode::Ia) {
+        1.0
+    } else {
+        0.0
+    }
+}
+/// quanto do corpo é vidro agora (0 sem o fundo de vidro)
+fn vidro_k() -> f32 {
+    let st = s();
+    let foto = st.foto.is_some() && VIDRO_FOTO.load(Ordering::Relaxed) && st.theme != Theme::Leopard;
+    if usa_vidro() || foto {
+        st.vid.x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+fn vidro_tinta() -> Cor {
+    if ui::dark() || notch() {
+        col(0.08, 0.08, 0.09, 0.50)
+    } else {
+        col(0.10, 0.10, 0.11, 0.42)
+    }
+}
+/// o contorno da forma (o mesmo do shape_ex) em pontos, para o recorte da janela de vidro; `d` recua a borda para dentro
+fn contorno_pts(p: RectF, rt: f32, rb: f32, d: f32) -> Vec<Ponto> {
+    let mut v: Vec<Ponto> = Vec::with_capacity(64);
+    let quad = |v: &mut Vec<Ponto>, a: Ponto, c: Ponto, b: Ponto| {
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let u = 1.0 - t;
+            v.push(pt(u * u * a.x + 2.0 * u * t * c.x + t * t * b.x, u * u * a.y + 2.0 * u * t * c.y + t * t * b.y));
+        }
+    };
+    if !notch() {
+        let p = rf(p.left + d, p.top + d, p.right - d, p.bottom - d);
+        let r = rb.min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0).max(0.0);
+        let (l, t, rr, b) = (p.left, p.top, p.right, p.bottom);
+        v.push(pt(l, t + r));
+        quad(&mut v, pt(l, t + r), pt(l, t), pt(l + r, t));
+        v.push(pt(rr - r, t));
+        quad(&mut v, pt(rr - r, t), pt(rr, t), pt(rr, t + r));
+        v.push(pt(rr, b - r));
+        quad(&mut v, pt(rr, b - r), pt(rr, b), pt(rr - r, b));
+        v.push(pt(l + r, b));
+        quad(&mut v, pt(l + r, b), pt(l, b), pt(l, b - r));
+        return v;
+    }
+    // o notch: as orelhas em cima (rt) e os cantos de baixo (rb), recuado d nos lados e embaixo (em cima fica colado)
+    let (l, r, top, bt) = (p.left + d, p.right - d, p.top, p.bottom - d);
+    let rt = rt.clamp(0.0, ((r - l) / 4.0).max(0.0));
+    let rb = rb.clamp(0.0, (bt - top - rt).min((r - l - 2.0 * rt) / 2.0).max(0.0));
+    v.push(pt(l, top));
+    quad(&mut v, pt(l, top), pt(l + rt, top), pt(l + rt, top + rt));
+    v.push(pt(l + rt, bt - rb));
+    quad(&mut v, pt(l + rt, bt - rb), pt(l + rt, bt), pt(l + rt + rb, bt));
+    v.push(pt(r - rt - rb, bt));
+    quad(&mut v, pt(r - rt - rb, bt), pt(r - rt, bt), pt(r - rt, bt - rb));
+    v.push(pt(r - rt, top + rt));
+    quad(&mut v, pt(r - rt, top + rt), pt(r - rt, top), pt(r, top));
+    v
 }
 fn vidro_cria(hi: HINSTANCE) {
     let v = vidro();
@@ -8171,6 +8591,11 @@ fn vidro_cria(hi: HINSTANCE) {
         v.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, w!("ShellIlhaFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
     }
     if !v.back.0.is_null() {
+        // nasce com o recorte vazio: nada dela aparece nem pega clique até o vidro ter uma forma
+        unsafe {
+            SetWindowRgn(v.back, CreateRectRgn(0, 0, 0, 0), false);
+        }
+        v.rgn = Some(Vec::new());
         apps::ours().push(v.back);
         v.ok = crate::backdrop::attach(v.back);
         log!("ilha: fundo de vidro {}", if v.ok { "pronto" } else { "indisponível (fica o fundo preto)" });
@@ -8184,10 +8609,21 @@ fn vidro_segue() {
     }
     let st = s();
     unsafe {
-        if v.rgn != Some(st.rgn) {
-            v.rgn = Some(st.rgn);
-            let g = st.rgn;
-            SetWindowRgn(v.back, CreateRectRgn(g.left, g.top, g.right, g.bottom), true);
+        // o recorte segue a forma deste quadro (o mesmo instante do recorte da ilha); sumindo ou preto: recorte vazio
+        let pts: Vec<POINT> = if st.rgn.right > st.rgn.left && st.vid.x > 0.001 {
+            let k = sc();
+            contorno_pts(shape_rect(), st.rt.x.max(0.0), st.rb.x.max(0.0), 0.5).iter().map(|q| POINT { x: (q.x * k).round() as i32, y: (q.y * k).round() as i32 }).collect()
+        } else {
+            Vec::new()
+        };
+        if v.rgn.as_ref() != Some(&pts) {
+            let g = if pts.len() >= 3 {
+                comum::windows::Win32::Graphics::Gdi::CreatePolygonRgn(&pts, comum::windows::Win32::Graphics::Gdi::WINDING)
+            } else {
+                CreateRectRgn(0, 0, 0, 0)
+            };
+            SetWindowRgn(v.back, g, true);
+            v.rgn = Some(pts);
         }
         if st.shown && usa_vidro() && IsWindowVisible(st.wnd).as_bool() {
             let mut r = RECT::default();
@@ -8205,14 +8641,30 @@ fn vidro_pinta() {
     }
     let st = s();
     let k = sc();
-    let p = shape_rect();
-    let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
-    // o entalhe é reto em cima: a peça começa acima da tela e as quinas de cima ficam de fora
-    let top = if notch() { p.top - rad - 2.0 } else { p.top };
-    let pc = crate::backdrop::Piece { r: rf(p.left * k, top * k, p.right * k, p.bottom * k), radius: rad * k, ..Default::default() };
-    let tint = if ui::dark() || notch() { col(0.08, 0.08, 0.09, 0.50) } else { col(0.10, 0.10, 0.11, 0.42) };
-    crate::backdrop::set_pieces(vidro().back, wmax() * k, hmax() * k, &[pc], tint, 12.0);
-    crate::backdrop::fade(vidro().back, st.a.x.clamp(0.0, 1.0), 1.0, 0.0, 0.0);
+    let v = vidro();
+    if st.vid.x <= 0.001 && st.vid.t == 0.0 {
+        // preto de novo: a próxima abertura monta a peça do tamanho dela
+        v.peca = None;
+    } else {
+        // a peça cobre a forma de agora e a final (o alvo da mola), com folga para o quique da mola; só cresce
+        let p = shape_rect();
+        let z = size_of(st.mode);
+        let alvo = rf((wmax() - z.w) / 2.0, p.top, (wmax() + z.w) / 2.0, p.top + z.h);
+        let f = 16.0;
+        let mut q = rf(p.left.min(alvo.left) - f, -40.0, p.right.max(alvo.right) + f, p.bottom.max(alvo.bottom) + f);
+        q = rf((q.left * k).floor(), (q.top * k).floor(), (q.right * k).ceil(), (q.bottom * k).ceil());
+        v.peca = Some(match v.peca {
+            Some(o) if o.left <= q.left && o.top <= q.top && o.right >= q.right && o.bottom >= q.bottom => o,
+            Some(o) => rf(o.left.min(q.left), o.top.min(q.top), o.right.max(q.right), o.bottom.max(q.bottom)),
+            None => q,
+        });
+    }
+    if let Some(r) = v.peca {
+        let pc = crate::backdrop::Piece { r, radius: 0.0, ..Default::default() };
+        crate::backdrop::set_pieces(v.back, wmax() * k, hmax() * k, &[pc], vidro_tinta(), 12.0);
+    }
+    // o vidro fica inteiro embaixo do preto: quem faz a troca é o preto do corpo da ilha (que anda no mesmo quadro)
+    crate::backdrop::fade(v.back, if st.vid.x > 0.001 { st.a.x.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0);
     vidro_segue();
 }
 pub fn create(hi: HINSTANCE) -> bool {
@@ -8294,8 +8746,10 @@ pub fn reload() {
         a.m_olhos = indice("ilha_mascote_olhos", &MASC_OLHOS);
         a.m_acess = indice("ilha_mascote_acessorio", &MASC_ACESS);
         a.m_tipo = indice("ilha_mascote_tipo", &MASC_TIPO);
-        // o tamanho da ilha aberta: a de sempre ou o painel do assistente (a janela cresce junto, no place() abaixo)
-        a.grande = shell::setting("ilha_tamanho", "normal") == "grande";
+        // o tamanho da ilha aberta: normal, painel médio (1,0x) ou painel grande (1,35x)
+        let tam = shell::setting("ilha_tamanho", "normal");
+        a.grande = tam == "grande" || tam == "medio";
+        a.panel_z = if tam == "medio" { PANEL_Z_MEDIO } else { PANEL_Z_GRANDE };
         CAPA_BUSCA.store(shell::setting("ilha_capa_busca", "1") != "0", Ordering::Relaxed);
     }
     if st.foto.is_none() {
@@ -8343,6 +8797,8 @@ pub fn reload() {
     CONTORNO.store(shell::setting("ilha_contorno", "0") == "1", Ordering::Relaxed);
     TODOS.store(shell::setting("ilha_monitor", "principal") == "todos", Ordering::Relaxed);
     PRIV_SEM_WACOS.store(shell::setting("privacidade_sem_wacos", "0") == "1", Ordering::Relaxed);
+    st.claude_on = shell::setting("ilha_claude", "0") == "1";
+    claude_liga();
     let th = theme_now();
     if th != st.theme || st.fonts.is_none() {
         st.theme = th;
@@ -8399,18 +8855,23 @@ pub fn reload() {
     }
 }
 /// tela cheia no monitor principal: Direct3D exclusivo ou apresentação, ou a janela mais de cima daquele monitor
-/// cobrindo a tela inteira (pula as nossas, as escondidas, as transparentes ao clique e os avisos pequenos)
-fn full_on_primary() -> bool {
+/// cobrindo a tela inteira (pula as nossas, as escondidas, as transparentes ao clique e os avisos pequenos). Vale também
+/// a tela cheia que esconde o Dock e a barra: um app da Loja continua "maximizado com título" em tela cheia, e uma janela
+/// média por cima do vídeo fazia a Ilha ficar. Janela nula: Direct3D exclusivo ou apresentação
+fn janela_cheia() -> Option<HWND> {
     unsafe {
         if let Ok(q) = SHQueryUserNotificationState() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
-                return true;
+                return Some(HWND::default());
             }
+        }
+        if let Some(j) = crate::principal::janela_cheia(mon_ilha()) {
+            return Some(j);
         }
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         // o monitor onde a ilha está (com ilha_monitor=todos pode não ser o principal)
         if !GetMonitorInfoW(mon_ilha(), &mut mi).as_bool() {
-            return false;
+            return None;
         }
         let m = mi.rcMonitor;
         let mon_area = (m.right - m.left) * (m.bottom - m.top);
@@ -8430,65 +8891,122 @@ fn full_on_primary() -> bool {
                     let cls = shell::class_name(h);
                     if cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
                         if mesa::is_desk_class(&cls) {
-                            return false; // chegou na mesa: nada em tela cheia
+                            return None; // chegou na mesa: nada em tela cheia
                         }
                         if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom {
-                            return !(IsZoomed(h).as_bool() && sty & WS_CAPTION.0 == WS_CAPTION.0); // maximizada com título não é
+                            return (!(IsZoomed(h).as_bool() && sty & WS_CAPTION.0 == WS_CAPTION.0)).then_some(h); // maximizada com título não é
                         }
                         if (x.right - x.left) * (x.bottom - x.top) >= mon_area / 4 {
-                            return false; // uma janela normal na frente
+                            return None; // uma janela normal na frente
                         }
                     }
                 }
             }
             h = next;
         }
-        false
+        None
     }
 }
-fn apply_full(on: bool) {
+/// a saída pode ser animada? Só por cima de vídeo, navegador e afins. Jogo: uma janela "sempre no topo" por cima dele pode
+/// tirá-lo da tela cheia. Janela que já é "sempre no topo" (captura de tela): a Ilha sairia na foto
+fn sai_animada(j: HWND) -> bool {
+    !j.0.is_null() && unsafe { GetWindowLongW(j, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0 && !crate::menubar::janela_de_jogo(j)
+}
+/// `cheia`: a janela em tela cheia (nula: tela travada, Direct3D exclusivo ou apresentação)
+fn apply_full(cheia: Option<HWND>) {
     let st = s();
+    let on = cheia.is_some();
     if on == st.full {
+        // um jogo entrou (ou a tela travou) no meio da saída animada
+        if on && st.shown && !sai_animada(cheia.unwrap_or_default()) {
+            hide_now();
+        }
         return;
     }
     st.full = on;
     if st.wnd.0.is_null() {
         return;
     }
-    log!("ilha: {}", if on { "tela cheia, some" } else { "saiu da tela cheia" });
-    if on {
-        // some na hora, sem animar: uma janela "sempre no topo" por cima do jogo pode tirá-lo da tela cheia
-        unsafe {
-            let _ = KillTimer(st.wnd, TM_EQ);
-            let _ = KillTimer(st.wnd, TM_HOVER);
-            let _ = KillTimer(st.wnd, TM_LEAVE);
-            if st.running {
-                st.running = false;
-                ui::frame_clock(st.wnd, WM_IL_FRAME, false);
+    if let Some(j) = cheia {
+        let anima = st.shown && sai_animada(j);
+        log!("ilha: tela cheia, some {} ({})", if anima { "animando" } else { "na hora" }, if j.0.is_null() { "sem janela".into() } else { shell::class_name(j) });
+        if anima {
+            escrita_fim();
+            st.open_on = false;
+            st.hover_in = false;
+            DE_PASSAGEM.store(false, Ordering::Relaxed);
+            unsafe {
+                let _ = KillTimer(st.wnd, TM_HOVER);
+                let _ = KillTimer(st.wnd, TM_LEAVE);
+                SetTimer(st.wnd, TM_SOME, 1200, None);
             }
-            let _ = ShowWindow(st.wnd, SW_HIDE);
+            st.sobe.t = if anim::reduce_motion() { 0.0 } else { 1.0 };
+        } else {
+            hide_now();
         }
-        st.shown = false;
-        st.rgn = RECT::default();
-        st.mode = Mode::Hidden;
-        st.prev = Mode::Hidden;
-        st.open_on = false;
-        st.hover_in = false;
-        let z = size_of(Mode::Hidden);
-        st.w = Spr { x: z.w, v: 0.0, t: z.w };
-        st.h = Spr { x: z.h, v: 0.0, t: z.h };
-        st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
-        st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
-        st.a = Spr::default();
+    } else {
+        log!("ilha: saiu da tela cheia");
+        unsafe {
+            let _ = KillTimer(st.wnd, TM_SOME);
+        }
+        // escondida: desce do topo; no meio da saída: volta de onde está
+        if !st.shown {
+            st.sobe = Spr { x: if anim::reduce_motion() { 0.0 } else { 1.0 }, v: 0.0, t: 0.0 };
+        }
+        st.sobe.t = 0.0;
     }
     update();
+}
+fn hide_now() {
+    let st = s();
+    unsafe {
+        let _ = KillTimer(st.wnd, TM_EQ);
+        let _ = KillTimer(st.wnd, TM_HOVER);
+        let _ = KillTimer(st.wnd, TM_LEAVE);
+        let _ = KillTimer(st.wnd, TM_SOME);
+        if st.running {
+            st.running = false;
+            ui::frame_clock(st.wnd, WM_IL_FRAME, false);
+        }
+        let _ = ShowWindow(st.wnd, SW_HIDE);
+    }
+    st.shown = false;
+    st.rgn = RECT::default();
+    // com ilha_vidro=1 o fundo de vidro é outra janela: só o vidro_segue a esconde, e o caminho que o chama
+    // (fim da animação para Hidden) não roda aqui, porque o modo já foi trocado à força. Sem isto a pílula de
+    // vidro ficava por cima do vídeo em tela cheia
+    vidro_segue();
+    st.mode = Mode::Hidden;
+    st.prev = Mode::Hidden;
+    st.open_on = false;
+    st.hover_in = false;
+    let z = size_of(Mode::Hidden);
+    st.w = Spr { x: z.w, v: 0.0, t: z.w };
+    st.h = Spr { x: z.h, v: 0.0, t: z.h };
+    st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
+    st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
+    st.a = Spr::default();
+    st.vid = Spr::default();
+    st.sobe = Spr::default();
+}
+pub fn set_overview(open: bool) {
+    let st = s();
+    if st.wnd.0.is_null() || st.overview == open {
+        return;
+    }
+    st.overview = open;
+    if open {
+        hide_now();
+    } else {
+        update();
+    }
 }
 /// a cada mudança da janela da frente: nada com a Ilha desligada; ligada, no máximo a cada 250 ms, com uma última
 /// conferência 250 ms depois do último movimento
 pub fn set_fullscreen(locked: bool) {
     let st = s();
     if locked {
-        apply_full(true);
+        apply_full(Some(HWND::default()));
         return;
     }
     if st.wnd.0.is_null() || !st.on {
@@ -8503,10 +9021,22 @@ pub fn set_fullscreen(locked: bool) {
         return;
     }
     st.full_checado = agora;
-    apply_full(full_on_primary());
+    apply_full(janela_cheia());
+}
+/// Discord (meedo, 07/12): o Launchpad abre TOPMOST por cima de tudo e a Ilha sumia atrás dele até a próxima
+/// atualização a pôr de volta em cima (o "notch" piscava). O Launchpad chama isto logo depois de aparecer
+pub fn raise() {
+    let st = s();
+    if st.wnd.0.is_null() || !st.on || !st.shown || st.foto.is_some() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(st.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 }
 /// a notificação na Ilha (no lugar do banner do canto); false = a Ilha está desligada
-pub fn notificacao(app: &str, titulo: &str, texto: &str) -> bool {
+/// `clique`: o que um clique na espiada faz (abrir o app da notificação)
+pub fn notificacao(app: &str, titulo: &str, texto: &str, clique: Option<Box<dyn Fn()>>) -> bool {
     let st = s();
     if st.wnd.0.is_null() || !st.on || !st.notes_on || st.full {
         return false;
@@ -8520,7 +9050,7 @@ pub fn notificacao(app: &str, titulo: &str, texto: &str) -> bool {
         app.to_string()
     };
     px_toca("Pop"); // ilha_sons
-    show_peek(Peek { title, sub, glyph: 0xEA8F, color: WHITE, ..Default::default() }, 4500);
+    show_peek(Peek { title, sub, glyph: 0xEA8F, color: WHITE, click: clique, ..Default::default() }, 4500);
     true
 }
 pub fn volume(level: f32, mute: bool) -> bool {
@@ -8562,6 +9092,15 @@ pub fn captura(copiada: bool) {
     st.copy_at = unsafe { GetTickCount() };
     show_hud(Hud::Shot, 1600);
 }
+/// aviso curto na Ilha, no mesmo formato do "Copiado"
+pub fn aviso(texto: &str) {
+    let st = s();
+    if st.wnd.0.is_null() || !st.on || st.full || st.peek_on || st.mode == Mode::Open {
+        return;
+    }
+    st.aviso_txt = texto.to_string();
+    show_hud(Hud::Aviso, 1400);
+}
 pub fn on() -> bool {
     s().on
 }
@@ -8588,17 +9127,13 @@ pub fn assistente_texto(t: &str) {
 /// #342: a letra — o botão da ilha e o item da barra de menus usam estes
 fn letra_h() -> f32 {
     let st = s();
-    if st.letra_on && st.m.has && crate::letra::tem() { 24.0 } else { 0.0 }
+    if st.letra_on && st.m.has && crate::letra::tem() { 34.0 } else { 0.0 }
 }
 pub fn letra_toggle() {
     let st = s();
     st.letra_on = !st.letra_on;
     shell::set_setting("ilha_letra", if st.letra_on { "1" } else { "0" });
-    st.letra_t.clear(); // ligada agora: procura a letra da música que já está tocando
-    st.letra_a.clear();
     if st.letra_on && st.m.has {
-        st.letra_t = st.m.title.clone();
-        st.letra_a = st.m.artist.clone();
         crate::letra::pedir(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
     }
     update();
@@ -8606,6 +9141,9 @@ pub fn letra_toggle() {
     if !st.running && st.shown {
         paint();
     }
+}
+pub fn letra_pronta() {
+    post(WM_IL_LETRA, 0, 0);
 }
 /// a linha da letra agora (vazio: sem faixa, sem letra ou desligada)
 pub fn letra_texto() -> String {
@@ -8640,6 +9178,12 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     st.theme = theme_now();
     make_fonts();
     st.on = true;
+    // "notch+vidro": a foto com o fundo de vidro (ilha_vidro=1)
+    let (estilo, com_vidro) = match estilo.split_once('+') {
+        Some((e, "vidro")) => (e, true),
+        _ => (estilo, false),
+    };
+    VIDRO_FOTO.store(com_vidro, Ordering::Relaxed);
     st.style = match estilo {
         "ilha" => Style::Ilha,
         "aviso" | "notificacao" => Style::Aviso,
@@ -8685,13 +9229,32 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
             st.peek = Peek { title: "olá".into(), ola: true, ..Default::default() };
             st.peek_on = true;
         }
+        // o Claude na Ilha: trabalhando (fechada), com música, a aba aberta e a seção do painel grande; com --exemplo,
+        // números inventados; sem, os do PC (uma leitura só dos arquivos locais)
+        "claude" | "claude-musica" | "claude-aberta" | "claude-painel" => {
+            st.claude_on = true;
+            st.cl = if crate::foto::exemplo() { crate::ilha_claude::exemplo() } else { crate::ilha_claude::ler_uma_vez() };
+            st.cl.ativo = true;
+            st.cl.n_ativos = st.cl.n_ativos.max(1);
+            if modo == "claude-musica" {
+                st.m = musica();
+            }
+            if modo == "claude-aberta" || modo == "claude-painel" {
+                st.open_on = true;
+                st.tab = TAB_CLAUDE;
+            }
+            if modo == "claude-painel" {
+                let a = ia();
+                (a.grande, a.panel_z) = (true, PANEL_Z_GRANDE);
+            }
+        }
         // o painel do assistente (ilha_tamanho=grande): o Início ou a Música
         m if m.starts_with("painel-") && m != "painel-musica" => px_foto(m),
         "painel" | "painel-musica" => {
             st.m = musica();
             st.open_on = true;
             let a = ia();
-            (a.grande, a.on, a.mascote, a.nome) = (true, true, true, "Jarvis".into());
+            (a.grande, a.panel_z, a.on, a.mascote, a.nome) = (true, PANEL_Z_GRANDE, true, true, "Jarvis".into());
             if modo == "painel" {
                 st.tab = TAB_IA;
                 a.sub = SUB_INICIO;
@@ -8712,9 +9275,12 @@ pub fn foto(tela_w: f32, estilo: &str, modo: &str) {
     st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
     st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
     st.a = Spr { x: 1.0, v: 0.0, t: 1.0 };
+    let g = vidro_alvo();
+    st.vid = Spr { x: g, v: 0.0, t: g };
     st.shown = st.mode != Mode::Hidden;
     paint();
 }
 
 // ---- o painel: chat, memória, timer, copiados, Meu PC, Início, edição do campo e molas
 include!("ilha_painel.rs");
+include!("ilha_claude_ui.rs");

@@ -11,7 +11,8 @@ use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
-use comum::windows::Win32::System::Ole::CF_HDROP;
+use comum::windows::Win32::System::Memory::*;
+use comum::windows::Win32::System::Ole::{OleSetClipboard, CF_HDROP, DROPEFFECT_MOVE};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
@@ -37,6 +38,10 @@ pub fn run_verb(verb: &str) {
     if paths.is_empty() {
         return;
     }
+    if s().tag_view == VIEW_TRASH && (verb == "copy" || verb == "cut") {
+        trash_clipboard(&paths, verb == "cut");
+        return;
+    }
     let folder = if s().folder.is_empty() { parent(&paths[0]) } else { s().folder.clone() };
     if s().folder.is_empty() {
         paths = same_folder_as(&paths);
@@ -49,6 +54,43 @@ pub fn run_verb(verb: &str) {
         flash(&tr("Não foi possível concluir a ação"));
     } else if verb == "delete" {
         record_trash(&paths);
+    }
+}
+/// Copiar/Recortar na Lixeira (Discord, #199): pela própria Lixeira. Pelos arquivos $Rxxxx soltos, colar numa pasta
+/// trazia o arquivo com o nome de dentro da Lixeira ($Rxxxx.ext) e deixava o $I dele para trás.
+fn trash_clipboard(paths: &[String], cut: bool) {
+    if crate::modo_foto() {
+        return;
+    }
+    if cut && trash_verb(paths, "cut") > 0 {
+        return;
+    }
+    let Some(d) = trash_data_object(paths) else {
+        flash(&tr("Não foi possível concluir a ação"));
+        return;
+    };
+    unsafe {
+        if cut {
+            // sem o verbo "cut" da Lixeira: o mesmo pedido de mover que o Explorador grava
+            let cf = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let p = GlobalLock(h) as *mut u32;
+                if !p.is_null() {
+                    *p = DROPEFFECT_MOVE.0;
+                    let _ = GlobalUnlock(h);
+                    let fe = FORMATETC { cfFormat: cf as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                    let mut sm = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+                    if d.SetData(&fe, &mut sm, true).is_err() {
+                        let _ = GlobalFree(h);
+                    }
+                } else {
+                    let _ = GlobalFree(h);
+                }
+            }
+        }
+        if OleSetClipboard(&d).is_err() {
+            flash(&tr("Não foi possível concluir a ação"));
+        }
     }
 }
 /// liga ou desliga a etiqueta `t` nos itens (gravando no próprio arquivo); t < 0 tira todas
@@ -147,8 +189,8 @@ pub(crate) fn free_name(folder: &str, stem: &str, ext: &str) -> String {
     }
     n
 }
-/// Comprimir, como no Finder: um item vira "nome completo.zip" ao lado; vários, "Arquivo.zip". O zip é montado pelo
-/// tar.exe do próprio Windows (System32) numa thread; no fim o Finder seleciona o .zip.
+/// Comprimir, como no Finder: um item vira "nome completo.zip" ao lado; vários, "Arquivo.zip". Montado numa thread
+/// (zipar.rs, GitLab #11: sem o tar.exe); no fim o Finder seleciona o .zip.
 fn compress_items(paths: &[String]) {
     if paths.is_empty() {
         return;
@@ -156,33 +198,21 @@ fn compress_items(paths: &[String]) {
     let folder = parent(&paths[0]);
     let base = if paths.len() == 1 { file_name(&paths[0]) } else { tr("Arquivo") };
     let zip = join(&folder, &free_name(&folder, &base, ".zip"));
-    let sys = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()) + "\\System32";
-    // "C:\" entre aspas viraria \" (aspas escapadas): a pasta-mãe sempre sem a barra no fim ("C:\." na raiz)
-    let dir_arg = |d: &str| if d.ends_with('\\') { format!("\"{d}.\"") } else { format!("\"{d}\"") };
-    let mut cmd = format!("\"{sys}\\tar.exe\" -a -c --options hdrcharset=UTF-8 -f \"{zip}\"");
-    for p in paths {
-        let Some(k) = p.rfind('\\') else { continue };
-        cmd += &format!(" -C {} \"{}\"", dir_arg(&p[..=k]), &p[k + 1..]);
-    }
+    let paths = paths.to_vec();
     flash(&tr("Comprimindo…"));
+    crate::set_timer(crate::T_ZIP, 150);
     let h = s().hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
-        let mut cw = wz(&cmd);
-        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: SW_HIDE.0 as u16, ..Default::default() };
-        let mut pi = PROCESS_INFORMATION::default();
-        let mut code = 1u32;
-        if CreateProcessW(PCWSTR::null(), PWSTR(cw.as_mut_ptr()), None, None, false, CREATE_NO_WINDOW, None, PCWSTR::null(), &si, &mut pi).is_ok() {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            let _ = GetExitCodeProcess(pi.hProcess, &mut code);
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
-        }
-        let ok = code == 0 && std::path::Path::new(&zip).exists();
-        if !ok {
-            let _ = std::fs::remove_file(&zip); // pela metade: não deixa um zip quebrado
-        }
+        // code: bit 0 = deu certo; do bit 8 em diante, quantos itens ficaram de fora (em uso, sem permissão)
+        let code = match crate::zipar::comprime(&paths, &zip) {
+            Ok(fora) => 1 | (fora.min(0xFFFF) << 8),
+            Err(e) => {
+                eprintln!("finder: comprimir falhou: {e}");
+                0
+            }
+        };
         let z = Box::into_raw(Box::new(zip));
-        if PostMessageW(HWND(h as *mut c_void), WM_APP_ZIPDONE, WPARAM(ok as usize), LPARAM(z as isize)).is_err() {
+        if PostMessageW(HWND(h as *mut c_void), WM_APP_ZIPDONE, WPARAM(code), LPARAM(z as isize)).is_err() {
             drop(Box::from_raw(z)); // a janela já fechou
         }
     });
@@ -211,7 +241,16 @@ fn archive_utility() -> std::path::PathBuf {
     exe_dir().join(comum::nomes::EXE_ARCHIVE)
 }
 
+/// o Utilitário de Arquivamento é opcional (pedido de 07/12/2026): Ajustes > Geral > Apps Padrão, desligado de
+/// fábrica. Desligado, o Finder comprime e expande .zip sozinho e o duplo clique abre o arquivo no app do Windows
+pub fn utility_on() -> bool {
+    comum::ajustes::setting("arquivador_padrao", "0") == "1" && archive_utility().is_file()
+}
+
 pub fn launch_archive(mode: &str, paths: &[String]) -> bool {
+    if !utility_on() {
+        return false;
+    }
     std::process::Command::new(archive_utility()).arg(mode).args(paths).spawn().is_ok()
 }
 
@@ -227,7 +266,20 @@ pub fn expand_one(z: &str) -> Option<String> {
         let tmp = join(&folder, &format!(".{stem}.expandindo-{}", GetCurrentProcessId()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir(&tmp).ok()?;
-        let code = run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""));
+        // GitLab #11: pelo zip do próprio Finder (o tar.exe caía com emoji no nome); o tar fica de reserva
+        let code = match crate::zipar::extrai(z, &tmp) {
+            Ok(()) => 0,
+            Err(_) if crate::zipar::cancelado() => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return None; // a pessoa cancelou: não tenta de novo pelo tar.exe
+            }
+            Err(e) => {
+                eprintln!("finder: expandir pelo zip falhou ({e}); tenta o tar.exe");
+                let _ = std::fs::remove_dir_all(&tmp);
+                let _ = std::fs::create_dir(&tmp);
+                run_hidden(&format!("\"{sys}\\tar.exe\" -x -f \"{z}\" -C \"{tmp}\""))
+            }
+        };
         let itens: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp).map(|r| r.flatten().collect()).unwrap_or_default();
         if code != 0 || itens.is_empty() {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -263,6 +315,7 @@ fn expand_items(paths: &[String]) {
         return;
     }
     flash(&tr("Expandindo…"));
+    crate::set_timer(crate::T_ZIP, 150);
     let h = s().hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         let mut ultimo = String::new();
@@ -283,6 +336,16 @@ fn expand_items(paths: &[String]) {
 /// fim do Comprimir (code 0/1) ou do Expandir (2/3): seleciona o resultado
 pub fn on_zip_done(code: usize, z: String) {
     let ok = code & 1 != 0;
+    let fora = code >> 8;
+    crate::kill_timer(crate::T_ZIP);
+    if !ok && crate::zipar::cancelado() {
+        flash(&tr("Cancelado"));
+        crate::invalidate();
+        return;
+    }
+    if code & 2 == 0 && ok && fora > 0 {
+        flash(&tr_pick("Comprimido; {} itens em uso ou sem permissão ficaram de fora", "Compressed; {} items in use or without permission were left out").replace("{}", &fora.to_string()));
+    }
     if code & 2 != 0 && !ok {
         flash(&tr("Não foi possível expandir"));
         if z.is_empty() {
@@ -405,6 +468,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
     const M_ARCHIVE: i32 = 25;
     const M_EXPAND_TO: i32 = 26;
     const M_COMPRESS_AS: i32 = 27;
+    const M_LAUNCHPAD: i32 = 28;
     const M_NEWFILE0: i32 = 300; // Novo Arquivo › tipos (issue #454)
     const M_ALWAYS0: i32 = 150; // Abrir Com › Sempre Abrir Com › app (issue #478)
     const M_DEFOPEN: i32 = 170; // Abrir Com › Sempre Abrir Com › o padrão do Windows
@@ -451,6 +515,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             pers.sub.push(Item::new(tr("Voltar ao Padrão"), M_PRESET).disabled(cur.is_none()));
             items.push(pers);
             items.push(i_(tr("Adicionar ao Dock"), M_DOCK, 0xE718)); // issue #469
+            items.push(i_(tr("Adicionar ao Launchpad"), M_LAUNCHPAD, 0xE80A));
         } else {
             // Abrir Com ›: os apps recomendados para o tipo do primeiro arquivo
             let mut with = i_(tr("Abrir Com"), 0, 0xE7AC);
@@ -492,6 +557,9 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             }
             with.sub.push(Item::new(tr("Outro…"), M_OTHER));
             items.push(with);
+            if paths.iter().all(|p| comum::novoarq::is_launchpad_item(p)) {
+                items.push(i_(tr("Adicionar ao Launchpad"), M_LAUNCHPAD, 0xE80A));
+            }
         }
         items.push(Item::sep());
         items.push(i_(tr("Mover para o Lixo"), M_TRASH, 0xE74D));
@@ -502,12 +570,18 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         }
         let zl = if paths.len() == 1 { format!("{}{one}”", tr("Comprimir “")) } else { format!("{}{}{}", tr("Comprimir "), paths.len(), tr(" Itens")) };
         items.push(i_(zl, M_ZIP, 0xF012));
-        let utility = archive_utility().is_file();
-        items.push(i_(tr("Comprimir…"), M_COMPRESS_AS, 0xF012).disabled(!utility));
+        let utility = utility_on();
+        if utility {
+            items.push(i_(tr("Comprimir…"), M_COMPRESS_AS, 0xF012));
+        }
         if paths.iter().any(|p| is_archive(p)) {
-            items.push(i_(tr("Abrir no Utilitário de Arquivamento"), M_ARCHIVE, 0xE8A7).disabled(!utility));
+            if utility {
+                items.push(i_(tr("Abrir no Utilitário de Arquivamento"), M_ARCHIVE, 0xE8A7));
+            }
             items.push(i_(tr("Expandir aqui"), M_UNZIP, 0xE8B7).disabled(!utility && !paths.iter().any(|p| is_zip(p))));
-            items.push(i_(tr("Expandir para…"), M_EXPAND_TO, 0xE8B7).disabled(!utility));
+            if utility {
+                items.push(i_(tr("Expandir para…"), M_EXPAND_TO, 0xE8B7));
+            }
         }
         items.push(i_(tr("Duplicar"), M_DUP, 0xF413));
         items.push(i_(tr("Criar Atalho"), M_ALIAS, 0xE71B));
@@ -703,6 +777,10 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             let n = comum::novoarq::fixar_no_dock(paths);
             flash(&if n > 0 { tr("Adicionado ao Dock") } else { tr("Já está no Dock") });
         }
+        M_LAUNCHPAD => {
+            let n = comum::novoarq::fixar_no_launchpad(paths);
+            flash(&if n > 0 { tr("Adicionado ao Launchpad") } else { tr("Já está no Launchpad") });
+        }
         _ if id >= M_NEWFILE0 && ((id - M_NEWFILE0) as usize) < novos.len() => {
             match comum::novoarq::criar(folder, &novos[(id - M_NEWFILE0) as usize]) {
                 Ok(c) => {
@@ -721,11 +799,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
             }
         }
         M_VIEWOPTS => s().view_opts = true,
-        M_HIDDEN => {
-            s().show_hidden = !s().show_hidden;
-            save_options();
-            reload();
-        }
+        M_HIDDEN => toggle_show_hidden(true),
         M_TERMINAL => {
             // o nosso Terminal (PowerShell) nesta pasta; sem ele, o PowerShell do Windows
             let term = terminal_exe();

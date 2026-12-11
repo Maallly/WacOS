@@ -214,9 +214,9 @@ fn marca_vista() {
 #[allow(clippy::too_many_arguments)]
 unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, size: f32, wgt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, r: RectF, c: Cor, display: bool) {
     let tf = if display { cjk::format(ui::dw(), "SF Pro Display", wgt, DWRITE_FONT_STYLE_NORMAL, size, "pt-br") } else { None }.unwrap_or_else(|| ui::format(size, wgt, false, al));
-    let _ = tf.SetTextAlignment(al);
+    let _ = comum::cjk::alinhar(&tf, al);
     let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_NO_WRAP);
     if let Ok(dots) = ui::dw().CreateEllipsisTrimmingSign(&tf) {
         let tr_ = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
         let _ = tf.SetTrimming(&tr_, &dots);
@@ -231,7 +231,7 @@ unsafe fn text(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, t: &str, size
 unsafe fn paragrafo(dc: Option<&ID2D1DeviceContext>, br: &ID2D1SolidColorBrush, t: &str, size: f32, wgt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, x: f32, y: f32, wd: f32, c: Cor) -> f32 {
     let tf = ui::format(size, wgt, false, al);
     let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    let _ = comum::cjk::quebrar(&tf, DWRITE_WORD_WRAPPING_WRAP);
     let tw = w(t);
     let Ok(lay) = ui::dw().CreateTextLayout(&tw, &tf, wd, 1000.0) else { return 0.0 };
     let mut m = DWRITE_TEXT_METRICS::default();
@@ -338,8 +338,7 @@ unsafe fn pagina(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, idx: usize,
         dc.FillEllipse(&ell(bc, 7.5, 7.5), br);
         br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
         if !simbolo::draw(&rt, "checkmark", rf(bc.x - 4.2, bc.y - 4.2, bc.x + 4.2, bc.y + 4.2), &br.cast().unwrap()) {
-            dc.DrawLine(pt(bc.x - 3.2, bc.y + 0.2), pt(bc.x - 0.8, bc.y + 2.6), br, 1.6, None);
-            dc.DrawLine(pt(bc.x - 0.8, bc.y + 2.6), pt(bc.x + 3.4, bc.y - 2.4), br, 1.6, None);
+            draw_polyline(dc, br, &[pt(bc.x - 3.2, bc.y + 0.2), pt(bc.x - 0.8, bc.y + 2.6), pt(bc.x + 3.4, bc.y - 2.4)], 1.6, false, None);
         }
         paragrafo(Some(dc), br, &tr(e), 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, tx, y, tw_, text1);
         y += h + 8.0;
@@ -416,8 +415,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     }
     if st.hover == 0 {
         br.SetColor(&col(0.30, 0.0, 0.0, 0.75));
-        dc.DrawLine(pt(c0.x - 2.6, c0.y - 2.6), pt(c0.x + 2.6, c0.y + 2.6), &br, 1.2, None);
-        dc.DrawLine(pt(c0.x - 2.6, c0.y + 2.6), pt(c0.x + 2.6, c0.y - 2.6), &br, 1.2, None);
+        draw_strokes(dc, &br, &[(pt(c0.x - 2.6, c0.y - 2.6), pt(c0.x + 2.6, c0.y + 2.6)), (pt(c0.x - 2.6, c0.y + 2.6), pt(c0.x + 2.6, c0.y - 2.6))], 1.2, None);
     }
     let text1 = if dark { col(1.0, 1.0, 1.0, 0.94) } else { col(0.0, 0.0, 0.0, 0.88) };
     let text2 = if dark { col(1.0, 1.0, 1.0, 0.55) } else { col(0.0, 0.0, 0.0, 0.50) };

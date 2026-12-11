@@ -63,6 +63,9 @@ struct S {
     mapa: usize,
     ev: HWINEVENTHOOK,
     ev_create: HWINEVENTHOOK,
+    /// a janela que vem para a frente ou deixa de estar escondida pelo DWM (apps da bandeja que voltam sem um novo
+    /// "mostrar": o Proton VPN ficava sem a barra até o app ser fechado e aberto de novo)
+    ev_frente: [HWINEVENTHOOK; 2],
     /// thread -> gancho (64 bits)
     hooks: HashMap<u32, HHOOK>,
     /// threads entregues ao host de 32 bits
@@ -112,16 +115,28 @@ const EXCLUDED_EXE: &[&str] = &[
     // fechar da barra paravam), VLC (issue #220: barra quebrada, duplo clique sem tela cheia), GeForce NOW (issues #195 e
     // #197: botões do Windows na barra e o jogo numa janela pequena)
     "adobe premiere pro.exe", "vlc.exe", "geforcenow.exe",
+    // InDesign e Illustrator (GitLab #13, 05/12/2026): com a DLL, as ferramentas da barra da esquerda não respondiam ao
+    // clique (o mesmo quadro do Premiere e do SolidWorks)
+    "indesign.exe", "illustrator.exe",
     // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac
     "peazip.exe", "pea.exe",
     // SolidWorks (issue #369): com a DLL, o painel de propriedades da esquerda não aparecia ao usar uma ferramenta
     "sldworks.exe",
     // Outlook clássico (issue #322): com a DLL, o cabeçalho da mensagem sumia do Painel de Leitura
     "outlook.exe",
+    // Outlook novo (WebView2, Discord 06/12/2026): com a DLL a interface saía errada e aparecia "Access denied." no meio
+    // da lista de e-mails; só nele
+    "olk.exe",
+    // Foxit PDF Reader/Editor (Discord 06/12/2026): a caixa da busca (Ctrl+F) não fechava mais; fechava com o WacOS parado.
+    // A janela principal desenha a própria barra (sem os botões do Mac de qualquer jeito)
+    "foxitpdfreader.exe", "foxitreader.exe", "foxitpdfeditor.exe", "foxitphantompdf.exe",
+    // Paint do Windows (Discord 07/12/2026): a barra do Mac ficava por cima da linha Arquivo/Editar/Exibir dele, e a faixa
+    // de ferramentas clara com o Windows escuro. Com a barra dele mesmo fica como no Windows puro
+    "mspaint.exe",
     // NVIDIA App e Painel de Controle NVIDIA (issue #423): a janela travava sem mover e o painel ficava instável
     "nvidia app.exe", "nvcplui.exe",
     "explorer.exe", "dwm.exe", "shell.exe", "arquivos.exe", "ajustes.exe", "monitoratividade.exe", "terminal.exe", "calculadora.exe", "notas.exe",
-    "wacosshell.exe", "wacosfinder.exe", "wacossettings.exe", "wacosactivitymonitor.exe", "wacosterminal.exe", "wacoscalculator.exe", "wacosnotes.exe", "wacoswindow32host.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+    "wacosshell.exe", "wacosfinder.exe", "wacossettings.exe", "wacosactivitymonitor.exe", "wacosterminal.exe", "wacoscalculator.exe", "wacosnotes.exe", "wacoswindow32host.exe", "searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe",
     "snippingtool.exe", "screenclippinghost.exe", // Ferramenta de Captura (gravação de tela parava)
     "applicationframehost.exe", "textinputhost.exe", "lockapp.exe", "shellexperiencehost.exe", "systemsettings.exe", "taskmgr.exe",
     "steam.exe", "steamwebhelper.exe", "gameoverlayui.exe", "battle.net.exe", "agent.exe", "eadesktop.exe", "eabackgroundservice.exe",
@@ -411,12 +426,20 @@ fn candidate(h: HWND) -> i32 {
         let _ = GetWindowRect(h, &mut wr);
         let mut c = POINT::default();
         let _ = ClientToScreen(h, &mut c);
-        if st.contains(WS_CAPTION) && c.y - wr.top >= 18 {
+        let cls = class_of(h);
+        // com o ajuste "botões do Mac em apps com barra própria" ligado, as famílias de jogos::classe_barra_propria
+        // (Bloco de Notas, Office, Firefox, WinUI 3) contam como barra própria mesmo com WS_CAPTION: o atalho da
+        // barra do Windows abaixo as pegava antes e o ajuste nunca as alcançava
+        if st.contains(WS_CAPTION) && c.y - wr.top >= 18
+            && !(shell::setting("barra_mac_propria", "0") == "1" && jogos::classe_barra_propria(&cls))
+        {
             return 1; // barra de título do Windows (a DLL confere de novo, com o DPI do programa)
         }
-        // barra própria (Chrome, Discord, Electron; e as famílias de jogos::classe_barra_propria: WinUI 3, UWP, Terminal,
-        // Bloco de Notas, Office, Firefox)
-        let cls = class_of(h);
+        // barra própria (Chrome, Discord, Electron; e as famílias de jogos::classe_barra_propria: WinUI 3,
+        // Bloco de Notas, Office, Firefox/Zen)
+        if cls == "MozillaDialogClass" && !ex.contains(WS_EX_NOACTIVATE) && !ex.contains(WS_EX_TOPMOST) && wr.right - wr.left >= 400 && wr.bottom - wr.top >= 300 {
+            return 2; // Zen Settings (dialogo com barra própria, resizable=no)
+        }
         if cls != "Chrome_WidgetWin_1" && !jogos::classe_barra_propria(&cls) {
             return 0;
         }
@@ -479,8 +502,15 @@ fn consider(h: HWND) {
         }
         return;
     }
-    if tela_cheia_exclusiva() || st.cheio {
-        return; // jogo/apresentação em tela cheia, ou tabela de ganchos cheia: nada novo agora
+    if st.cheio {
+        return; // tabela de ganchos cheia: nada novo agora
+    }
+    if tela_cheia_exclusiva() {
+        // jogo/apresentação em tela cheia (ou o Windows dizendo "ocupado" por causa de uma janela sempre por cima): a
+        // janela fica numa fila e é tentada de novo a cada 3 s. Antes ela só ganhava a barra quando recebia o foco: o
+        // Shell reiniciado nessa hora deixava todos os apps sem a barra do Mac (a barra "sumia")
+        adiar(h);
+        return;
     }
     let mut is32 = false;
     let pm = allowed(h, pid, &mut is32);
@@ -489,9 +519,34 @@ fn consider(h: HWND) {
     }
     hook(h, tid, is32, "ao mostrar");
 }
+static ADIADAS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+static ADIADAS_TIMER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn adiar(h: HWND) {
+    let mut v = ADIADAS.lock().unwrap_or_else(|e| e.into_inner());
+    if !v.contains(&(h.0 as isize)) && v.len() < 256 {
+        v.push(h.0 as isize);
+    }
+    if ADIADAS_TIMER.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let t = unsafe { SetTimer(None, 0, 3000, Some(adiadas_tick)) };
+        ADIADAS_TIMER.store(t, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+unsafe extern "system" fn adiadas_tick(_: HWND, _: u32, _: usize, _: u32) {
+    if tela_cheia_exclusiva() {
+        return; // ainda ocupado: a fila espera
+    }
+    let t = ADIADAS_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        let _ = KillTimer(None, t);
+    }
+    let v = std::mem::take(&mut *ADIADAS.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in v {
+        consider(HWND(h as *mut _));
+    }
+}
 /// pode pôr o gancho: barra do Windows (tipo 1) no programa permitido; barra própria (tipo 2) no Chromium ou nas classes
-/// de jogos::classe_barra_propria. O ApplicationFrameHost (quadro de todos os apps UWP) fica fora da DLL por padrão e
-/// só entra para a barra própria com os botões Mac experimentais ligados (barra_mac_propria=1)
+/// de jogos::classe_barra_propria (com barra_mac_propria=1 ou cantos_ao_maximizar=1). O ApplicationFrameHost (quadro de
+/// todos os apps UWP) fica fora da DLL (desde 07/12/2026 também com os botões Mac experimentais ligados, barra_mac_propria=1)
 fn propria_ok(h: HWND, tipo: i32, pm: &Permissao) -> bool {
     if tipo != 2 {
         return pm.ok;
@@ -500,11 +555,19 @@ fn propria_ok(h: HWND, tipo: i32, pm: &Permissao) -> bool {
     if cls == "Chrome_WidgetWin_1" {
         return pm.ok && pm.chromium;
     }
-    if !jogos::classe_barra_propria(&cls) || shell::setting("barra_mac_propria", "0") != "1" {
+    if cls == "MozillaDialogClass" {
+        return pm.ok && pm.exe == "zen.exe" && shell::setting("barra_mac_propria", "0") == "1";
+    }
+    let precisa = shell::setting("barra_mac_propria", "0") == "1"
+        || shell::setting(comum::ampliacao::CANTOS_AO_MAXIMIZAR, "0") == "1";
+    if !jogos::classe_barra_propria(&cls) || !precisa {
         return false;
     }
+    // UWP (Configurações do Windows, 07/12/2026): os botões do Windows são desenhados pelo ApplicationFrameHost na
+    // ApplicationFrameTitleBarWindow, por cima da faixa filha (os dois conjuntos juntos, os do Mac em cima do título e
+    // uma linha azul antes do minimizar). O quadro UWP fica com a barra do Windows
     if cls == "ApplicationFrameWindow" {
-        return pm.exe == "applicationframehost.exe" && !pm.full.is_empty();
+        return false;
     }
     pm.ok
 }
@@ -606,14 +669,20 @@ fn put(dst: &mut [u16; 520], s_: &str) {
     dst[v.len()] = 0;
 }
 unsafe extern "system" fn undo_cb(h: HWND, l: LPARAM) -> BOOL {
-    if !GetPropW(h, w!("MacJanela")).is_invalid() || !GetPropW(h, w!("MacJanelaLeve")).is_invalid() {
+    if !GetPropW(h, w!("MacJanela")).is_invalid() || !GetPropW(h, w!("MacJanelaLeve")).is_invalid() || !GetPropW(h, w!("WacOSZoomWindow")).is_invalid() {
         let _ = PostMessageW(h, l.0 as u32, WPARAM(0), LPARAM(0));
     }
     TRUE
 }
 unsafe extern "system" fn undo_send_cb(h: HWND, l: LPARAM) -> BOOL {
-    if !GetPropW(h, w!("MacJanela")).is_invalid() || !GetPropW(h, w!("MacJanelaLeve")).is_invalid() {
-        let _ = SendMessageTimeoutW(h, l.0 as u32, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
+    if !GetPropW(h, w!("MacJanela")).is_invalid() || !GetPropW(h, w!("MacJanelaLeve")).is_invalid() || !GetPropW(h, w!("WacOSZoomWindow")).is_invalid() {
+        let r = SendMessageTimeoutW(h, l.0 as u32, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
+        // um programa ocupado não respondia a tempo e ficava com os botões do Mac depois de o WacOS fechar: o pedido fica
+        // na fila dele (a DLL continua carregada lá) e é atendido quando ele voltar
+        if r.0 == 0 {
+            let _ = PostMessageW(h, l.0 as u32, WPARAM(0), LPARAM(0));
+            log!("janelas: uma janela não respondeu ao desfazer a barra: pedido deixado na fila dela");
+        }
     }
     TRUE
 }
@@ -656,6 +725,7 @@ pub fn start() {
         }
         if shell::setting("janelas_mac", "1") != "1" {
             // desligado: o Shell anterior pode ter saído reiniciando (sem desfazer): as janelas voltam ao Windows agora
+            sincronizar_zen();
             let _ = EnumWindows(Some(undo_cb), LPARAM(undo as isize));
             return;
         }
@@ -714,6 +784,7 @@ pub fn start() {
             return;
         }
         load_extra();
+        sincronizar_zen();
         // programas de 32 bits: a DLL de 32 bits fica no rundll32.exe de 32 bits do Windows (entrada WacOSHost), que recebe
         // os pedidos de gancho pela janela "MacJanela32Host". Numa thread: abrir o processo e esperar ele ficar pronto
         // parou a interface 2,9 s ao iniciar com o disco ocupado (issue #32)
@@ -738,6 +809,10 @@ pub fn start() {
         }
         st.ev = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         st.ev_create = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, None, Some(on_create), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        st.ev_frente = [
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+            SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+        ];
         let _ = EnumWindows(Some(consider_cb), LPARAM(0));
     }
 }
@@ -749,6 +824,7 @@ pub fn lista_mudou() {
     let st = s();
     let velha = st.extra.clone();
     load_extra();
+    sincronizar_zen();
     if st.proc_.is_none() {
         return;
     }
@@ -822,6 +898,12 @@ pub fn stop() {
             let _ = UnhookWinEvent(st.ev_create);
             st.ev_create = HWINEVENTHOOK::default();
         }
+        for e in st.ev_frente.iter_mut() {
+            if !e.is_invalid() {
+                let _ = UnhookWinEvent(*e);
+                *e = HWINEVENTHOOK::default();
+            }
+        }
     }
     // Reiniciando (ShellReiniciar): a DLL fica carregada nos apps e continua cuidando das janelas; o Shell novo assume
     if st.manter {
@@ -836,4 +918,158 @@ pub fn stop() {
     }
     soltar();
     st.nasc.clear();
+}
+
+// ---- Integração opcional do Zen Browser (userChrome.css + user.js): esconde os botões do Windows no topo direito
+// (evitando que a faixa cubra a página web) e reserva espaço à esquerda para os semáforos do Mac na janela principal,
+// no Compact Mode e na janela de Zen Settings. Só altera blocos delimitados por marcadores e reverte ao desligar.
+const ZEN_JS_INI: &str = "// WACOS-ZEN-TITLEBAR-START";
+const ZEN_JS_FIM: &str = "// WACOS-ZEN-TITLEBAR-END";
+const ZEN_CSS_INI: &str = "/* WACOS-ZEN-TITLEBAR-START */";
+const ZEN_CSS_FIM: &str = "/* WACOS-ZEN-TITLEBAR-END */";
+
+const ZEN_USER_JS: &str = r#"// WACOS-ZEN-TITLEBAR-START
+user_pref("zen.view.experimental-no-window-controls", false);
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+// WACOS-ZEN-TITLEBAR-END"#;
+
+const ZEN_USER_CHROME: &str = r#"/* WACOS-ZEN-TITLEBAR-START */
+#main-window .titlebar-buttonbox-container,
+#zen-settings-window .titlebar-buttonbox-container {
+  display: none !important;
+}
+
+#main-window:not([inDOMFullscreen="true"]):not([zen-right-side="true"]) #zen-sidebar-top-buttons {
+  box-sizing: border-box !important;
+  max-width: 100% !important;
+  overflow: hidden !important;
+  padding-inline-start: 66px !important;
+  -moz-window-dragging: drag !important;
+  --toolbarbutton-inner-padding: 4px !important;
+  --toolbarbutton-outer-padding: 1px !important;
+}
+
+#main-window[zen-compact-mode="true"]:not([customizing]):not([inDOMFullscreen="true"])
+  #navigator-toolbox:not([zen-has-hover]):not([zen-user-show]):not([zen-has-empty-tab]):not([flash-popup]):not([has-popup-menu]):not([movingtab]):not([zen-compact-mode-active])
+  #zen-sidebar-top-buttons {
+  -moz-window-dragging: no-drag !important;
+}
+
+#main-window[zen-single-toolbar="true"]:not([inDOMFullscreen="true"]) #zen-sidebar-top-buttons {
+  --zen-toolbar-height: 38px !important;
+}
+
+#main-window[zen-single-toolbar="true"]:not([inDOMFullscreen="true"]) #zen-sidebar-top-buttons .toolbarbutton-1 {
+  padding: 0 1px !important;
+  min-width: 24px !important;
+}
+
+#main-window:not([inDOMFullscreen="true"])[zen-right-side="true"] #zen-appcontent-navbar-wrapper {
+  padding-inline-start: 66px !important;
+  -moz-window-dragging: drag !important;
+}
+
+#zen-settings-window #zen-settings-sidebar {
+  padding-top: 44px !important;
+  -moz-window-dragging: drag !important;
+}
+/* WACOS-ZEN-TITLEBAR-END */"#;
+
+fn aplicar_bloco_marcado(orig: &str, ini: &str, fim: &str, bloco: Option<&str>) -> String {
+    let norm = orig.replace("\r\n", "\n");
+    let sem_bloco = if let Some(s) = norm.find(ini) {
+        if let Some(rel_e) = norm[s..].find(fim) {
+            let e = s + rel_e + fim.len();
+            let antes = norm[..s].trim_end_matches('\n');
+            let depois = norm[e..].trim_start_matches('\n');
+            match (antes.is_empty(), depois.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => depois.to_string(),
+                (false, true) => antes.to_string(),
+                (false, false) => format!("{antes}\n\n{depois}"),
+            }
+        } else {
+            norm.trim_end_matches('\n').to_string()
+        }
+    } else {
+        norm.trim_end_matches('\n').to_string()
+    };
+    match bloco {
+        Some(b) => {
+            if sem_bloco.is_empty() {
+                format!("{b}\n")
+            } else {
+                format!("{sem_bloco}\n\n{b}\n")
+            }
+        }
+        None => {
+            if sem_bloco.is_empty() {
+                String::new()
+            } else {
+                format!("{sem_bloco}\n")
+            }
+        }
+    }
+}
+
+fn atualizar_arquivo_zen(caminho: &std::path::Path, ini: &str, fim: &str, bloco: Option<&str>) {
+    let existia = caminho.exists();
+    if bloco.is_none() && !existia {
+        return;
+    }
+    let orig = if existia { std::fs::read_to_string(caminho).unwrap_or_default() } else { String::new() };
+    let novo = aplicar_bloco_marcado(&orig, ini, fim, bloco);
+    if novo == orig.replace("\r\n", "\n") {
+        return;
+    }
+    if novo.is_empty() {
+        let _ = std::fs::remove_file(caminho);
+        return;
+    }
+    if let Some(pai) = caminho.parent() {
+        let _ = std::fs::create_dir_all(pai);
+    }
+    let _ = std::fs::write(caminho, novo);
+}
+
+pub fn sincronizar_zen() {
+    let excluido = s().extra.iter().any(|e| e == "zen.exe" || e.contains("zen.exe"));
+    let ativo = shell::setting("janelas_mac", "1") == "1" && shell::setting("barra_mac_propria", "0") == "1" && !excluido;
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let profiles = std::path::PathBuf::from(appdata).join("zen").join("Profiles");
+    let Ok(rd) = std::fs::read_dir(&profiles) else { return };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || !dir.join("prefs.js").exists() {
+            continue;
+        }
+        atualizar_arquivo_zen(&dir.join("user.js"), ZEN_JS_INI, ZEN_JS_FIM, if ativo { Some(ZEN_USER_JS) } else { None });
+        atualizar_arquivo_zen(&dir.join("chrome").join("userChrome.css"), ZEN_CSS_INI, ZEN_CSS_FIM, if ativo { Some(ZEN_USER_CHROME) } else { None });
+    }
+}
+
+#[cfg(test)]
+mod zen_tests {
+    use super::*;
+
+    #[test]
+    fn insere_atualiza_e_remove_preservando_conteudo_do_usuario() {
+        let user_css = ".custom-rule { color: red; }\n";
+        let com_bloco = aplicar_bloco_marcado(user_css, ZEN_CSS_INI, ZEN_CSS_FIM, Some(ZEN_USER_CHROME));
+        assert!(com_bloco.contains(".custom-rule { color: red; }"));
+        assert!(com_bloco.contains(ZEN_CSS_INI));
+        assert!(com_bloco.contains("#zen-settings-window"));
+
+        // idempotente ao aplicar de novo
+        let de_novo = aplicar_bloco_marcado(&com_bloco, ZEN_CSS_INI, ZEN_CSS_FIM, Some(ZEN_USER_CHROME));
+        assert_eq!(com_bloco, de_novo);
+
+        // remover deixa intacto o CSS original do usuário
+        let sem_bloco = aplicar_bloco_marcado(&com_bloco, ZEN_CSS_INI, ZEN_CSS_FIM, None);
+        assert_eq!(sem_bloco, ".custom-rule { color: red; }\n");
+
+        // arquivo só com o bloco do WacOS volta a vazio ao remover
+        let so_bloco = aplicar_bloco_marcado("", ZEN_JS_INI, ZEN_JS_FIM, Some(ZEN_USER_JS));
+        assert_eq!(aplicar_bloco_marcado(&so_bloco, ZEN_JS_INI, ZEN_JS_FIM, None), "");
+    }
 }

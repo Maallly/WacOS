@@ -107,6 +107,13 @@ fn path_of(it: Option<&IShellItem>) -> String {
 fn file_name(p: &str) -> &str {
     p.rsplit('\\').next().unwrap_or(p)
 }
+/// o campo "Nome" do diálogo do Windows depois de escolher: um nome, ou vários entre aspas ("a.png" "b.png")
+fn nomes_do_campo(results: &[String]) -> String {
+    match results {
+        [um] => file_name(um).to_string(),
+        _ => results.iter().map(|r| format!("\"{}\"", file_name(r))).collect::<Vec<_>>().join(" "),
+    }
+}
 /// aspas do jeito que o CommandLineToArgvW do Finder entende: barras antes de aspa dobram e aspas internas são escapadas
 /// (só pôr aspas em volta quebrava tudo com uma pasta "D:\": issue #19)
 fn q(s: &str) -> String {
@@ -212,6 +219,12 @@ impl IModalWindow_Impl for $t {
                     "abrir"
                 };
                 let mut cmd = format!("{} {} --lista --escolher {modo}", q(&finder), q(&start));
+                // Discord (Ren!, 06/12): a pasta que o programa pede (SetFolder / SetSaveAsItem, ex.: a pasta do projeto no
+                // FL Studio) vale mais que a última pasta lembrada pelo Finder, como no diálogo do Windows. Só a pasta
+                // padrão (SetDefaultFolder) cede à lembrada
+                if !st.folder.is_empty() {
+                    cmd += " --pasta-fixa";
+                }
                 if st.opts & FOS_ALLOWMULTISELECT.0 != 0 {
                     cmd += " --multi";
                 }
@@ -291,7 +304,8 @@ impl IModalWindow_Impl for $t {
                     return Err(HRESULT::from_win32(ERROR_CANCELLED.0).into());
                 }
                 st.chosen = true;
-                log(&format!("  escolhido: {}", st.results[0]));
+                // issue #173: com vários, o log mostra quantos voltaram (antes só aparecia o 1º)
+                log(&format!("  escolhido: {}{}", st.results[0], if st.results.len() > 1 { format!(" (+{} arquivos)", st.results.len() - 1) } else { String::new() }));
                 // o original fica coerente, para quem perguntar a ele (ex.: controles extras)
                 let _ = self.inner.SetFileTypeIndex(st.type_index);
                 let first = st.results[0].clone();
@@ -308,12 +322,7 @@ impl IModalWindow_Impl for $t {
                         }
                     }
                 }
-                if st.results.len() > 1 {
-                    let nomes = st.results.iter().map(|r| format!("\"{}\"", file_name(r))).collect::<Vec<_>>().join(" ");
-                    let _ = self.inner.SetFileName(pc(&wz(&nomes)));
-                } else {
-                    let _ = self.inner.SetFileName(pc(&wz(file_name(&first))));
-                }
+                let _ = self.inner.SetFileName(pc(&wz(&nomes_do_campo(&st.results))));
                 let ev = st.events.clone();
                 let tipo_mudou = !st.types.is_empty() && st.type_index != tipo_antes;
                 drop(st);
@@ -436,7 +445,8 @@ impl IFileDialog_Impl for $t {
         crate::guarda_com(|| {
             let st = self.st.borrow();
             if st.chosen {
-                return unsafe { SHStrDupW(pc(&wz(file_name(&st.results[0])))) };
+                // issue #173: com vários, o mesmo que o do Windows devolve ("a.png" "b.png"), não só o 1º
+                return unsafe { SHStrDupW(pc(&wz(&nomes_do_campo(&st.results)))) };
             }
             unsafe { self.inner.GetFileName() }
         })
@@ -777,6 +787,10 @@ unsafe fn gancho_de(this: *mut core::ffi::c_void) -> (*mut Gancho, usize) {
 unsafe extern "system" fn qi_thunk(this: *mut core::ffi::c_void, iid: *const GUID, o: *mut *mut core::ffi::c_void) -> HRESULT {
     let (g, i) = gancho_de(this);
     let g = &*g;
+    // o diálogo do Windows não é IInspectable nem ágil: o embrulho também não diz ser (fica com a resposta do original)
+    if !iid.is_null() && (*iid == IInspectable::IID || *iid == IAgileObject::IID) {
+        return g.inner.query(iid, o);
+    }
     if !iid.is_null() && *iid == IFileDialog2::IID && !g.d2 {
         if !o.is_null() {
             *o = std::ptr::null_mut();
@@ -803,7 +817,10 @@ fn gancho_qi(unk: &IUnknown, inner: &IUnknown) {
     unsafe {
         let w = std::mem::size_of::<usize>();
         // (ponteiro da interface no objeto, entradas da vtable)
-        let mut slots: Vec<(*mut core::ffi::c_void, usize)> = vec![(unk.as_raw(), 3)];
+        // a identidade do `#[implement]` é uma vtable de IInspectable (6 entradas): copiar só as 3 do IUnknown deixava o
+        // GetIids/GetRuntimeClassName lendo fora da cópia, e o .NET (que pergunta por IInspectable ao criar o RCW) caía
+        // com 0xC0000409 (PowerShell, WinForms, WPF...)
+        let mut slots: Vec<(*mut core::ffi::c_void, usize)> = vec![(unk.as_raw(), std::mem::size_of::<IInspectable_Vtbl>() / w)];
         macro_rules! slot {
             ($i:ty, $v:ty) => {
                 if let Ok(x) = unk.cast::<$i>() {
@@ -908,4 +925,14 @@ pub extern "system" fn DllMain(h: HINSTANCE, why: u32, _: *mut core::ffi::c_void
 #[allow(dead_code)]
 fn _usa(x: &[u16]) -> String {
     from_w(x)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::nomes_do_campo;
+    #[test]
+    fn um_nome_ou_varios_entre_aspas() {
+        assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into()]), "x.png");
+        assert_eq!(nomes_do_campo(&[r"C:\a\x.png".into(), r"C:\a\y z.jpg".into()]), r#""x.png" "y z.jpg""#);
+    }
 }
