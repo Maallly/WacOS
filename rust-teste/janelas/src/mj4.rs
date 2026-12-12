@@ -536,6 +536,17 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
             porque = 2 | px1.min(4095) << 4 | py1.min(4095) << 16 | if i.chunk_w != 0 { 1 << 30 } else { 0 }; // e onde
         }
         // o resto pequeno fica atrás da faixa da esquerda, que já pinta a cor da barra ali
+        // Opera e Opera GX: o quadro é o próprio da Opera (sem o BrowserFrameViewWin do Chromium, não há gancho para abrir o
+        // espaço das abas), então o que está à esquerda (1ª aba, logo da Opera) não anda: em vez de os botões do Mac ficarem
+        // em cima das abas, a faixa recusa e a janela fica com os botões do Windows
+        if cobre && !recusa && i.cromo && exe_name() == "opera.exe" {
+            recusa = true;
+            porque = 2 | px1.min(4095) << 4 | py1.min(4095) << 16;
+            if !i.sobra_avisada {
+                conta(h, "Opera: o que está à esquerda não anda: recusa em vez de cobrir as abas");
+                i.sobra_avisada = true;
+            }
+        }
         if cobre && !recusa && !i.sobra_avisada {
             conta(h, "o que está à esquerda não anda: coberto pelos botões");
             i.sobra_avisada = true;
