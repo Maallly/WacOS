@@ -699,6 +699,8 @@ static G_LP_SLOT2: AtomicIsize = AtomicIsize::new(0);
 /// e a medida das abas passa a valer. Se a linha da tabela apontasse para uma função que o Chrome não usa, a faixa
 /// cobriria a 1ª aba sem recusar (as regressões da build-63)
 pub static G_LP_CHAMADO: AtomicBool = AtomicBool::new(false);
+pub static G_LP_H5: AtomicU32 = AtomicU32::new(0);
+pub static G_LP_H9: AtomicU32 = AtomicU32::new(0);
 pub fn gancho_vivo() -> bool {
     G_LP_SLOT.load(Ordering::SeqCst) != 0 && G_LP_CHAMADO.load(Ordering::SeqCst)
 }
@@ -714,6 +716,11 @@ unsafe fn layout_params_corpo(self_: *mut core::ffi::c_void, out: *mut core::ffi
     let r = orig(self_, out);
     G_LP_CHAMADO.store(true, Ordering::SeqCst);
     let need = lead_w_get();
+    if !out.is_null() {
+        let p = out as *const f32;
+        G_LP_H5.store((*p.add(5)).to_bits(), Ordering::SeqCst);
+        G_LP_H9.store((*p.add(9)).to_bits(), Ordering::SeqCst);
+    }
     if !out.is_null() && need > 0.0 {
         let p = out as *mut f32;
         if *p.add(4) < need {
